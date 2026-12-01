@@ -74,6 +74,42 @@ ros2 launch my_nav2_robot full_navigation.launch.py controller:=dwb
 
 三个可以任意组合：planner:=astar|navfn、smoother:=qp|simple、controller:=dwa|dwb。自写 DWA 每周期把 map 下的路径变换到局部代价地图的 odom 坐标系，再进行路径匹配。
 
+## 关键帧与局部子地图前端
+
+默认启动已经使用关键帧 + 局部子地图的帧到地图 GICP：
+
+```bash
+ros2 launch my_nav2_robot full_navigation.launch.py
+```
+
+需要对照原来的帧间里程计时显式切回：
+
+```bash
+ros2 launch my_nav2_robot full_navigation.launch.py frontend_mode:=scan_to_scan
+```
+
+只验证前端、手动发速度时：
+
+```bash
+ros2 launch my_nav2_robot gazebo_sim.launch.py \
+  odom_source:=gicp use_rviz:=true
+```
+
+点云仍经过原来的自车 / 地面过滤和 0.15 m 降采样。第一帧建立关键帧；相对最后一个关键帧移动至少 0.4 m，或转动至少 0.25 rad，就增加关键帧。关键帧保留完整三维雷达位姿和该帧点云，统一变换到初始雷达坐标系；每次从当前位置附近挑选关键帧，合并并降采样成局部子地图。当前点云配准到这张子地图，直接得到绝对局部位姿。历史仅由成功接受的点云更新，配准失败、跳变或时间戳异常的帧不进入关键帧。
+
+配准使用最后接受的位姿作为初值；时间间隔连续且不超过 0.5 s 时，使用有界恒速预测。子地图未变化时复用目标点云、KD 树和协方差。默认最多保留 60 个关键帧，选用 8 m 内最近的 10 个组成子地图，子地图体素为 0.2 m。半径内没有关键帧时使用最近的一帧尝试配准；旧关键帧按时间淘汰。
+
+参数放在 `src/my_nav2_frontend/config/frontend_params.yaml`，也可通过 `frontend_params_file:=/绝对路径/参数.yaml` 指定副本。`frontend_mode` 启动参数优先于 YAML 中的 `alignment_mode`；切回原算法用 `frontend_mode:=scan_to_scan`。
+
+两个调试话题已经加进默认 RViz 配置：
+
+- **Frontend Submap**：`/frontend/local_submap`，PointCloud2，实际参与配准的局部目标点云，已经补偿初始雷达外参，位于 `odom` 系。
+- **Frontend Keyframes**：`/frontend/keyframes`，Path，当前保留的关键帧底盘位姿，位于 `odom` 系，带原始时间戳。
+
+两项订阅的 Durability 都是 Transient Local，后开 RViz 也能收到当前数据。单看局部地图时把 RViz 的 Fixed Frame 设为 `odom`；正常导航保持 `map` 即可，RViz 会通过 TF 把 `odom` 下的点云和关键帧变换过来。导航依旧使用平面 `/odom`；关键帧和配准内部保留三维位姿。若单独运行节点并设置 `publish_navigation_odom:=false`，调试话题使用原始 `lidar_odom` 系和雷达位姿。
+
+这是有界的局部里程计地图，尚无回环检测、位姿图优化、全局点云保存、IMU 融合或点云运动去畸变。地面过滤仍针对当前平地小车仿真；上下坡等三维运动需要重新设计该预处理。AMCL 继续负责导航中的全局定位修正。
+
 ## 真值对照模式
 
 /ground_truth 始终保留用于评估，GICP 不从它读取运动初值或纠正估计。/wheel_odom 是差速插件的原始输出，也不直接驱动默认导航。
@@ -129,7 +165,7 @@ ros2 run nav2_map_server map_saver_cli -f /tmp/my_nav2_map
 - my_nav2_smoother：以原路径点为变量，固定首尾，对参考偏差和二阶差分建立二次代价；x、y 分别用高斯消元求解，然后作为三次 B 样条控制点。曲线碰撞时回退，输出间距 0.1 m。
 - my_nav2_controller：基础 DWA。采样 (vx, wz)、预测 0.8 s 轨迹、撞到致命格的丢掉，剩下的按「离路径多远、沿路径剩余长度、朝向差多少、速度大小」四项加权打分，权重在 `FollowPath` 下面。剩余长度按路径弧长算，不用到终点的直线距离——房子里的路径要绕墙，拐角处直着走反而离终点更远，用直线距离会让车停在拐角。位置进入 `goal_tolerance` 之后停止平移、只原地转到目标朝向，避免在终点附近来回蹭。碰撞检查从轨迹第 1 个点开始（第 0 点是当前位置，算进去会死锁）；车心已在致命格或所有候选都被判撞时进入脱困模式，允许以 `escape_reverse_speed` 倒车并按末端代价下降选方向。碰撞检查中心点用 253、车体轮廓用 254：253 是膨胀带，轮廓点落进去只说明离得近；254 才是真压到障碍。轮廓按 5 cm 在边上插点，避免细桌腿从两个角之间漏过去，`check_footprint: false` 可退回只查中心。代价地图的 `min_obstacle_height` 取 0.25 m（高于车壳顶 0.19 m，滤掉自车回波，桌腿和墙仍在），`obstacle_min_range` 取 0.10 m（否则贴到 0.3 m 内的桌腿会被丢掉）。
 
-GICP 仍是帧间里程计，没有子地图、回环或 IMU 融合；全局漂移由 AMCL 校正。里程计中的固定协方差只是仿真初值，不是完整的不确定度估计。当前重点是先验证定位导航链路，然后再分别改进这些算法。
+GICP 默认保留帧间里程计，可用 `frontend_mode:=scan_to_submap` 开启上述关键帧局部子地图。两种模式均无回环或 IMU 融合；AMCL 的全局修正作用于 map → odom，不会反向优化关键帧。里程计中的固定协方差只是仿真初值，不是完整的不确定度估计。
 
 ## 验证
 
@@ -137,6 +173,10 @@ GICP 仍是帧间里程计，没有子地图、回环或 IMU 融合；全局漂�
 
 ```bash
 python3 src/my_nav2_frontend/test/test_gicp_odometry.py
+
+# 单元检查 + 两种前端的实际节点回归
+colcon test --packages-select my_nav2_frontend --event-handlers console_direct+
+colcon test-result --verbose
 ```
 
-这个检查向实际 GICP 节点输入已知运动的点云，检查外参补偿、平面位姿、速度、TF，以及配准失败后的恢复，不发布 /ground_truth。
+节点回归分别运行两种配准模式，不发布 /ground_truth。检查已知运动下的外参补偿、位姿、速度、TF，以及失败恢复、重复 / 逆序时间戳；子地图模式加入 `A → A+B → B → A` 的可见结构变化，最后一步需要历史关键帧才能配准，并检查往返运动、历史淘汰、调试点云坐标和关键帧位姿。单元检查覆盖关键帧阈值、纯旋转、固定系拼接、近邻选择、缓存和容量上限。

@@ -68,7 +68,10 @@ def generate_launch_description():
     )
     gicp_frontend = Node(
         package='my_nav2_frontend', executable='gicp_frontend', name='gicp_frontend',
-        parameters=[{'use_sim_time': use_sim_time, 'publish_navigation_odom': True}],
+        parameters=[LaunchConfiguration('frontend_params_file'), {
+            'use_sim_time': use_sim_time, 'publish_navigation_odom': True,
+            'alignment_mode': LaunchConfiguration('frontend_mode'),
+        }],
         output='screen',
         condition=IfCondition(PythonExpression(["'", odom_source, "' == 'gicp'"])),
     )
@@ -111,6 +114,10 @@ def generate_launch_description():
         DeclareLaunchArgument('z_pose', default_value='0.01'),
         DeclareLaunchArgument('odom_source', default_value='ground_truth',
                               choices=['gicp', 'ground_truth']),
+        DeclareLaunchArgument('frontend_mode', default_value='scan_to_submap',
+                              choices=['scan_to_scan', 'scan_to_submap']),
+        DeclareLaunchArgument('frontend_params_file', default_value=os.path.join(
+            get_package_share_directory('my_nav2_frontend'), 'config', 'frontend_params.yaml')),
         DeclareLaunchArgument('lidar_type', default_value='gpu_ray', choices=['gpu_ray', 'ray']),
         # ROS 环境未必 source 过 Gazebo setup.sh；house 的 model://ground_plane 必须可解析。
         AppendEnvironmentVariable('GAZEBO_MODEL_PATH', '/usr/share/gazebo-11/models'),

@@ -112,6 +112,8 @@ def _launch_setup(context):
                 'world': world, 'gui': LaunchConfiguration('gui'), 'use_rviz': 'false',
                 'use_sim_time': use_sim_time, 'x_pose': x_pose, 'y_pose': y_pose,
                 'odom_source': odom_source, 'lidar_type': LaunchConfiguration('lidar_type'),
+                'frontend_mode': LaunchConfiguration('frontend_mode'),
+                'frontend_params_file': LaunchConfiguration('frontend_params_file'),
                 'local_only': LaunchConfiguration('local_only'),
             }.items()),
         Node(package='rviz2', executable='rviz2', name='rviz2', output='screen',
@@ -164,6 +166,11 @@ def generate_launch_description():
         SetEnvironmentVariable('ROS_LOCALHOST_ONLY', PythonExpression([
             "'1' if '", LaunchConfiguration('local_only'), "' == 'true' else '0'"])),
         DeclareLaunchArgument('odom_source', default_value='gicp', choices=['gicp', 'ground_truth']),
+        DeclareLaunchArgument('frontend_mode', default_value='scan_to_submap',
+                              choices=['scan_to_scan', 'scan_to_submap'],
+                              description='Default to keyframe local submaps; use scan_to_scan for the original frontend.'),
+        DeclareLaunchArgument('frontend_params_file', default_value=os.path.join(
+            get_package_share_directory('my_nav2_frontend'), 'config', 'frontend_params.yaml')),
         DeclareLaunchArgument('localization', default_value='amcl', choices=['amcl', 'ground_truth']),
         DeclareLaunchArgument('lidar_type', default_value='gpu_ray', choices=['gpu_ray', 'ray']),
         DeclareLaunchArgument('planner', default_value='astar', choices=['astar', 'navfn'],
