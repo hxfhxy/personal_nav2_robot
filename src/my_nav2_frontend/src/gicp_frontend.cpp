@@ -1,4 +1,4 @@
-// 雷达前端：相邻两帧点云做 GICP，把增量位姿乘起来当里程计。
+// 雷达前端：保留帧间 GICP，可选关键帧局部子地图配准。
 // 订阅 /points（16 线雷达，PointCloud2），发布 /lidar_odom（nav_msgs::Odometry）
 // /lidar_odom 保留雷达原始结果；/odom 和 odom -> base_footprint 供 Nav2 使用。
 // /ground_truth 只用来在终端里对照误差，不参与计算。
@@ -7,10 +7,14 @@
 #include <mutex>
 #include <string>
 #include <stdexcept>
+#include <vector>
 
+#include "my_nav2_frontend/keyframe_submap.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
+#include "nav_msgs/msg/path.hpp"
+#include "pcl/common/transforms.h"
 #include "pcl/filters/voxel_grid.h"
 #include "pcl/point_cloud.h"
 #include "pcl/point_types.h"
@@ -54,7 +58,7 @@ pcl::PointCloud<pcl::PointXYZ>::Ptr downsample(
 
 }  // namespace
 
-// 订阅 /points，相邻两帧做 GICP；AMCL 独立维护 map -> odom。
+// 订阅 /points，可选帧间 / 帧到子地图 GICP；AMCL 独立维护 map -> odom。
 class GicpFrontend : public rclcpp::Node
 {
 public:
@@ -73,6 +77,13 @@ public:
     declare_parameter("self_filter_min", std::vector<double>{-0.30, -0.21, -0.05});
     declare_parameter("self_filter_max", std::vector<double>{0.22, 0.21, 0.25});
     declare_parameter("min_registration_height", 0.05);
+    declare_parameter("alignment_mode", "scan_to_scan");
+    declare_parameter("keyframe_translation", 0.4);
+    declare_parameter("keyframe_rotation", 0.25);
+    declare_parameter("keyframe_max_count", 60);
+    declare_parameter("submap_max_keyframes", 10);
+    declare_parameter("submap_radius", 8.0);
+    declare_parameter("submap_voxel_leaf", 0.2);
 
     voxel_leaf_ = get_parameter("voxel_leaf").as_double();
     max_correspondence_distance_ = get_parameter("max_correspondence_distance").as_double();
@@ -96,6 +107,29 @@ public:
     if (voxel_leaf_ <= 0.0 || max_correspondence_distance_ <= 0.0 || num_threads_ < 1) {
       throw std::invalid_argument("GICP leaf size, correspondence distance and threads must be positive");
     }
+    alignment_mode_ = get_parameter("alignment_mode").as_string();
+    if (alignment_mode_ != "scan_to_scan" && alignment_mode_ != "scan_to_submap") {
+      throw std::invalid_argument("alignment_mode must be scan_to_scan or scan_to_submap");
+    }
+    if (alignment_mode_ == "scan_to_submap") {
+      const auto max_count = get_parameter("keyframe_max_count").as_int();
+      const auto local_count = get_parameter("submap_max_keyframes").as_int();
+      if (max_count < 2 || local_count < 1) {
+        throw std::invalid_argument("Keyframe counts must be positive; history must hold at least two");
+      }
+      my_nav2_frontend::KeyframeSubmap::Config config;
+      config.translation = get_parameter("keyframe_translation").as_double();
+      config.rotation = get_parameter("keyframe_rotation").as_double();
+      config.max_keyframes = static_cast<size_t>(max_count);
+      config.max_local_keyframes = static_cast<size_t>(local_count);
+      config.radius = get_parameter("submap_radius").as_double();
+      config.voxel_leaf = get_parameter("submap_voxel_leaf").as_double();
+      submap_ = std::make_unique<my_nav2_frontend::KeyframeSubmap>(config);
+      submap_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
+        "/frontend/local_submap", rclcpp::QoS(1).transient_local());
+      keyframes_pub_ = create_publisher<nav_msgs::msg::Path>(
+        "/frontend/keyframes", rclcpp::QoS(1).transient_local());
+    }
 
     const auto points_topic = get_parameter("points_topic").as_string();
     const auto ground_truth_topic = get_parameter("ground_truth_topic").as_string();
@@ -117,8 +151,9 @@ public:
 
     RCLCPP_INFO(
       get_logger(),
-      "GICP listens to %s; navigation odometry %s. Ground truth is evaluation only.",
-      points_topic.c_str(), publish_navigation_odom_ ? "enabled" : "disabled");
+      "GICP mode %s listens to %s; navigation odometry %s. Ground truth is evaluation only.",
+      alignment_mode_.c_str(), points_topic.c_str(),
+      publish_navigation_odom_ ? "enabled" : "disabled");
   }
 
 private:
@@ -202,52 +237,135 @@ private:
 
     if (!previous_.cloud) {
       previous_ = current;  // 第一帧只当目标，没有相对运动
+      if (submap_) {
+        submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds());
+        submap_->target(accumulated_.translation());
+        publishSubmap(msg->header.stamp);
+      }
       publish(msg->header.stamp, accumulated_, 0.0);
       return;
     }
 
+    const double dt = (current.stamp - previous_.stamp).seconds();
     Eigen::Isometry3d delta = Eigen::Isometry3d::Identity();
-    if (!align(previous_.cloud, current.cloud, delta)) {
+    Eigen::Isometry3d candidate = Eigen::Isometry3d::Identity();
+    bool aligned = false;
+    if (submap_) {
+      // 有界恒速预测只作为初值；丢帧较长时退回最后接受的位姿，不读真值。
+      Eigen::Isometry3d guess = accumulated_;
+      if (previous_dt_ > 0.0 && dt <= 2.0 * previous_dt_ && dt <= 0.5) {
+        const double ratio = dt / previous_dt_;
+        const Eigen::AngleAxisd rotation(last_increment_.rotation());
+        Eigen::Isometry3d predicted = Eigen::Isometry3d::Identity();
+        predicted.linear() = Eigen::AngleAxisd(
+          rotation.angle() * ratio, rotation.axis()).toRotationMatrix();
+        predicted.translation() = last_increment_.translation() * ratio;
+        guess = accumulated_ * predicted;
+      }
+      const auto target = submap_->target(guess.translation());
+      if (target->size() >= 50) {
+        aligned = align(target, current.cloud, candidate, guess);
+        delta = accumulated_.inverse() * candidate;
+      } else {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "Local submap has fewer than 50 points; reduce submap_voxel_leaf");
+      }
+    } else {
+      aligned = align(previous_.cloud, current.cloud, delta, Eigen::Isometry3d::Identity());
+      candidate = accumulated_ * delta;
+    }
+    if (!aligned) {
       // 保留最后成功帧，恢复时仍能补回中间的运动；不伪造新的 odom / TF。
       return;
     }
 
     const double step = delta.translation().norm();
     const double turn = Eigen::AngleAxisd(delta.rotation()).angle();
-    if (!delta.matrix().allFinite() || step > 1.0 || std::abs(turn) > 1.0) {
+    if (!candidate.matrix().allFinite() || !delta.matrix().allFinite() ||
+      step > 1.0 || std::abs(turn) > 1.0)
+    {
       RCLCPP_WARN(
         get_logger(), "Reject GICP step %.2f m, %.2f rad", step, turn);
       return;
     }
 
-    accumulated_ = accumulated_ * delta;  // 当前帧在起始雷达坐标系里的位姿
-    publish(msg->header.stamp, accumulated_, (current.stamp - previous_.stamp).seconds());
+    // 子地图配准直接给出绝对位姿，不能再乘一次 accumulated_。
+    accumulated_ = candidate;
+    last_increment_ = delta;
+    previous_dt_ = dt;
+    if (submap_) {
+      submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds());
+      submap_->target(accumulated_.translation());
+      publishSubmap(msg->header.stamp);
+    }
+    publish(msg->header.stamp, accumulated_, dt);
     logComparison(previous_, current, delta);
     previous_ = current;
   }
 
   bool align(
-    const pcl::PointCloud<pcl::PointXYZ>::Ptr & target,
+    const pcl::PointCloud<pcl::PointXYZ>::ConstPtr & target,
     const pcl::PointCloud<pcl::PointXYZ>::Ptr & source,
-    Eigen::Isometry3d & delta) const
+    Eigen::Isometry3d & estimate, const Eigen::Isometry3d & guess)
   {
-    small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> registration;
+    small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> scan_registration;
+    // 子地图不变时复用 KD 树和协方差；旧模式仍保持独立帧间配准。
+    auto & registration = submap_ ? submap_registration_ : scan_registration;
     registration.setRegistrationType("GICP");  // 用局部协方差，不是点到点 ICP
     registration.setNumThreads(static_cast<int>(num_threads_));
     registration.setNumNeighborsForCovariance(20);
     registration.setMaxCorrespondenceDistance(max_correspondence_distance_);
     registration.setMaximumIterations(25);
-    registration.setInputTarget(target);  // 上一帧固定
+    registration.setInputTarget(target);
     registration.setInputSource(source);  // 当前帧被对齐过去
 
     pcl::PointCloud<pcl::PointXYZ> aligned;
-    registration.align(aligned);  // 初值是单位阵。
+    registration.align(aligned, guess.matrix().cast<float>());
     if (!registration.hasConverged() || registration.getRegistrationResult().num_inliers < 50) {
       RCLCPP_WARN(get_logger(), "GICP did not converge");
       return false;
     }
-    delta.matrix() = registration.getFinalTransformation().cast<double>();
+    estimate.matrix() = registration.getFinalTransformation().cast<double>();
     return true;
+  }
+
+  void publishSubmap(const builtin_interfaces::msg::Time & stamp)
+  {
+    const bool changed = published_revision_ != submap_->revision();
+    if (!changed && (rclcpp::Time(stamp) - rclcpp::Time(submap_message_.header.stamp)).seconds() < 1.0) {
+      return;
+    }
+    if (changed) {
+      const auto target = submap_->target(accumulated_.translation());
+      pcl::PointCloud<pcl::PointXYZ> visible;
+      if (publish_navigation_odom_) {
+        // 初始雷达系 -> 初始底盘系；与现有导航 odom 原点一致，不额外发布 TF。
+        pcl::transformPointCloud(*target, visible, base_to_lidar_.matrix().cast<float>());
+      } else {
+        visible = *target;
+      }
+      pcl::toROSMsg(visible, submap_message_);
+      submap_message_.header.frame_id = publish_navigation_odom_ ? odom_frame_ : "lidar_odom";
+      keyframes_message_.poses.clear();
+      for (const auto & frame : submap_->keyframes()) {
+        geometry_msgs::msg::PoseStamped pose;
+        pose.header.frame_id = submap_message_.header.frame_id;
+        pose.header.stamp = rclcpp::Time(frame.stamp_ns, RCL_ROS_TIME);
+        const Eigen::Isometry3d visible_pose = publish_navigation_odom_ ?
+          base_to_lidar_ * frame.pose * base_to_lidar_.inverse() : frame.pose;
+        pose.pose = tf2::toMsg(visible_pose);
+        keyframes_message_.poses.push_back(pose);
+      }
+      published_revision_ = submap_->revision();
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
+        "Submap: %zu stored keyframes, %zu local keyframes, %zu points",
+        submap_->keyframes().size(), submap_->selectedIds().size(), target->size());
+    }
+    // 静止时也以 1 Hz 刷新消息时间，RViz 后加入订阅时仍可使用当前 map -> odom。
+    submap_message_.header.stamp = stamp;
+    keyframes_message_.header = submap_message_.header;
+    submap_pub_->publish(submap_message_);
+    keyframes_pub_->publish(keyframes_message_);
   }
 
   void logComparison(
@@ -330,6 +448,14 @@ private:
   Eigen::Vector3d self_min_;
   Eigen::Vector3d self_max_;
   double min_registration_height_{0.05};
+  std::string alignment_mode_;
+  std::unique_ptr<my_nav2_frontend::KeyframeSubmap> submap_;
+  small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> submap_registration_;
+  uint64_t published_revision_{0};
+  sensor_msgs::msg::PointCloud2 submap_message_;
+  nav_msgs::msg::Path keyframes_message_;
+  Eigen::Isometry3d last_increment_{Eigen::Isometry3d::Identity()};
+  double previous_dt_{0.0};
 
   Eigen::Isometry3d accumulated_;
   Eigen::Isometry3d base_to_lidar_{Eigen::Isometry3d::Identity()};
@@ -342,6 +468,8 @@ private:
 
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr navigation_odom_pub_;
+  rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr submap_pub_;
+  rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr keyframes_pub_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

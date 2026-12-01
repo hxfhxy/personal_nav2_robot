@@ -1,0 +1,10 @@
+gicp_frontend:
+  ros__parameters:
+    # 默认使用关键帧 + 局部子地图；需要旧帧间模式时显式设 scan_to_scan。
+    alignment_mode: scan_to_submap
+    keyframe_translation: 0.4
+    keyframe_rotation: 0.25          # rad，相对最后一个关键帧
+    keyframe_max_count: 60          # 历史有界；不是全局地图
+    submap_max_keyframes: 10
+    submap_radius: 8.0              # 按关键帧中心距选取，m
+    submap_voxel_leaf: 0.2

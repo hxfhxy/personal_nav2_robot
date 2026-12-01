@@ -35,6 +35,11 @@ if(NOT small_gicp_POPULATED)
   FetchContent_Populate(small_gicp)
 endif()
 
+add_library(keyframe_submap STATIC src/keyframe_submap.cpp)
+target_include_directories(keyframe_submap PUBLIC include)
+target_include_directories(keyframe_submap SYSTEM PUBLIC ${PCL_INCLUDE_DIRS})
+target_link_libraries(keyframe_submap ${PCL_LIBRARIES})
+
 add_executable(gicp_frontend src/gicp_frontend.cpp)
 target_include_directories(gicp_frontend SYSTEM PRIVATE
   ${PCL_INCLUDE_DIRS}
@@ -49,7 +54,7 @@ ament_target_dependencies(gicp_frontend
   tf2_eigen
   pcl_conversions
 )
-target_link_libraries(gicp_frontend ${PCL_LIBRARIES})
+target_link_libraries(gicp_frontend keyframe_submap)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(gicp_frontend OpenMP::OpenMP_CXX)
 endif()
@@ -57,5 +62,19 @@ endif()
 install(TARGETS gicp_frontend
   DESTINATION lib/${PROJECT_NAME}
 )
+install(DIRECTORY config DESTINATION share/${PROJECT_NAME})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  find_package(ament_cmake_test REQUIRED)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  ament_add_gtest(test_keyframe_submap test/test_keyframe_submap.cpp)
+  target_link_libraries(test_keyframe_submap keyframe_submap)
+  ament_add_test(gicp_odometry
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_gicp_odometry.py
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    TIMEOUT 120
+    ENV ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=173 ROS_LOG_DIR=/tmp/my_nav2_frontend_test_logs)
+endif()
 
 ament_package()
