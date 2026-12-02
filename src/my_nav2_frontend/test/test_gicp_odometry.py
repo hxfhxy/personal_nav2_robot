@@ -16,6 +16,7 @@ import numpy as np
 import rclpy
 from ament_index_python.packages import get_package_prefix
 from geometry_msgs.msg import TransformStamped
+from my_nav2_interfaces.msg import MappingKeyframe
 from nav_msgs.msg import Odometry, Path as NavPath
 from rclpy.qos import DurabilityPolicy, QoSProfile
 from sensor_msgs.msg import PointCloud2
@@ -44,16 +45,19 @@ class GicpOdometryTest(unittest.TestCase):
         namespace = f'/gicp_regression_{os.getpid()}'
         ros_args = ['--ros-args']
         for topic in ('points', 'odom', 'lidar_odom', 'ground_truth', 'tf', 'tf_static',
-                      'frontend/local_submap', 'frontend/keyframes'):
+                      'frontend/local_submap', 'frontend/keyframes', 'frontend/mapping_keyframe'):
             ros_args.extend(['-r', f'/{topic}:={namespace}/{topic}'])
         rclpy.init(args=ros_args)
         node = rclpy.create_node('gicp_regression')
         received, transforms, submaps, paths = [], [], [], []
+        mapping_frames = []
         node.create_subscription(Odometry, '/odom', received.append, 10)
         node.create_subscription(TFMessage, '/tf', transforms.append, 10)
         debug_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
         node.create_subscription(PointCloud2, '/frontend/local_submap', submaps.append, debug_qos)
         node.create_subscription(NavPath, '/frontend/keyframes', paths.append, debug_qos)
+        node.create_subscription(MappingKeyframe, '/frontend/mapping_keyframe', mapping_frames.append,
+                                 QoSProfile(depth=10, durability=DurabilityPolicy.TRANSIENT_LOCAL))
         publisher = node.create_publisher(PointCloud2, '/points', 10)
         broadcaster = StaticTransformBroadcaster(node)
         static = TransformStamped()
@@ -75,6 +79,7 @@ class GicpOdometryTest(unittest.TestCase):
         executable = Path(get_package_prefix('my_nav2_frontend')) / 'lib/my_nav2_frontend/gicp_frontend'
         env = dict(os.environ, ROS_LOG_DIR=tempfile.mkdtemp(prefix='gicp_test_logs_'))
         parameters = ['-p', f'alignment_mode:={mode}',
+                      '-p', f'publish_mapping_keyframes:={str(mode == "scan_to_submap").lower()}',
                       '-p', 'keyframe_translation:=0.12', '-p', 'keyframe_rotation:=0.16',
                       '-p', 'keyframe_max_count:=4', '-p', 'submap_max_keyframes:=2']
         process = subprocess.Popen([str(executable)] + ros_args + parameters, stdout=log, stderr=log,
@@ -102,6 +107,9 @@ class GicpOdometryTest(unittest.TestCase):
                 elif step == 1 or step >= 4:
                     visible = np.vstack([world, remote])
             xyz = (np.linalg.inv(base @ extrinsic) @ visible.T).T[:, :3]
+            # A return fixed on the robot must be removed from both mapping and registration.
+            self_point = (np.linalg.inv(extrinsic) @ np.array([0, 0, .15, 1]))[:3]
+            xyz = np.vstack([xyz, self_point, [np.nan, 0, 0], [np.inf, 0, 0]])
             if bad:
                 xyz += 100.0  # no correspondences; must not replace the accepted reference
             header = Header(frame_id='test_laser')
@@ -137,10 +145,12 @@ class GicpOdometryTest(unittest.TestCase):
                 if i == 3:
                     spin_for(0.1)
                     path_count = len(paths)
+                    mapping_count = len(mapping_frames)
                     publisher.publish(cloud(stamp - interval_ns // 2, pose(0, 0, 0), bad=True))
                     spin_for(0.3)
                     self.assertEqual(stamp_ns(received[-1]), stamp - interval_ns)
                     self.assertEqual(len(paths), path_count)
+                    self.assertEqual(len(mapping_frames), mapping_count)
                 # Return through the same area, exercising absolute submap poses and eviction.
                 if submap_mode:
                     u = 2 * i if i <= 3 else i + 3 if i <= 10 else 23 - i
@@ -199,9 +209,29 @@ class GicpOdometryTest(unittest.TestCase):
                                             np.abs(xyz[:, 0] - 13.0), np.abs(xyz[:, 1] - 8.0)]),
                                   axis=0)
                 self.assertLess(np.quantile(residual, 0.99), 0.04)
+                self.assertGreater(len(mapping_frames), 4)
+                self.assertEqual([m.id for m in mapping_frames], list(range(len(mapping_frames))))
+                for frame in mapping_frames:
+                    expected = expected_by_stamp[stamp_ns(frame)] @ extrinsic
+                    self.assertEqual(frame.header.frame_id, 'odom')
+                    self.assertEqual(frame.cloud.header.frame_id, 'test_laser')
+                    self.assertEqual(frame.header.stamp, frame.cloud.header.stamp)
+                    p = frame.pose.position
+                    np.testing.assert_allclose([p.x, p.y, p.z], expected[:3, 3], atol=.02)
+                    points = np.asarray([tuple(p) for p in point_cloud2.read_points(
+                        frame.cloud, field_names=('x', 'y', 'z'), skip_nans=True)])
+                    base_points = (extrinsic @ np.column_stack([points, np.ones(len(points))]).T).T[:, :3]
+                    self.assertFalse(np.any(np.all((base_points >= [-.3, -.21, -.05]) &
+                                                   (base_points <= [.22, .21, .25]), axis=1)))
+                # Initial mapping cloud retains the floor, unlike the registration submap.
+                first_points = np.asarray([tuple(p) for p in point_cloud2.read_points(
+                    mapping_frames[0].cloud, field_names=('x', 'y', 'z'), skip_nans=True)])
+                world_points = (extrinsic @ np.column_stack([first_points, np.ones(len(first_points))]).T).T
+                self.assertGreater(np.count_nonzero(np.abs(world_points[:, 2]) < .01), 100)
             else:
                 self.assertFalse(paths)
                 self.assertFalse(submaps)
+                self.assertFalse(mapping_frames)
         finally:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGINT)

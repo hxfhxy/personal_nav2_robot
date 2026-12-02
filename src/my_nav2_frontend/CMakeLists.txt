@@ -20,6 +20,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(tf2_eigen REQUIRED)
 find_package(pcl_conversions REQUIRED)
+find_package(my_nav2_interfaces REQUIRED)
 find_package(PCL REQUIRED COMPONENTS common filters)
 find_package(OpenMP)
 
@@ -53,6 +54,7 @@ ament_target_dependencies(gicp_frontend
   tf2_ros
   tf2_eigen
   pcl_conversions
+  my_nav2_interfaces
 )
 target_link_libraries(gicp_frontend keyframe_submap)
 if(OpenMP_CXX_FOUND)

@@ -114,6 +114,9 @@ def _launch_setup(context):
                 'odom_source': odom_source, 'lidar_type': LaunchConfiguration('lidar_type'),
                 'frontend_mode': LaunchConfiguration('frontend_mode'),
                 'frontend_params_file': LaunchConfiguration('frontend_params_file'),
+                'mapping_3d': LaunchConfiguration('mapping_3d'),
+                'mapping_directory': LaunchConfiguration('mapping_directory'),
+                'mapping_params_file': LaunchConfiguration('mapping_params_file'),
                 'local_only': LaunchConfiguration('local_only'),
             }.items()),
         Node(package='rviz2', executable='rviz2', name='rviz2', output='screen',
@@ -171,6 +174,10 @@ def generate_launch_description():
                               description='Default to keyframe local submaps; use scan_to_scan for the original frontend.'),
         DeclareLaunchArgument('frontend_params_file', default_value=os.path.join(
             get_package_share_directory('my_nav2_frontend'), 'config', 'frontend_params.yaml')),
+        DeclareLaunchArgument('mapping_3d', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('mapping_directory', default_value=''),
+        DeclareLaunchArgument('mapping_params_file', default_value=os.path.join(
+            get_package_share_directory('my_nav2_mapping'), 'config', 'mapping_params.yaml')),
         DeclareLaunchArgument('localization', default_value='amcl', choices=['amcl', 'ground_truth']),
         DeclareLaunchArgument('lidar_type', default_value='gpu_ray', choices=['gpu_ray', 'ray']),
         DeclareLaunchArgument('planner', default_value='astar', choices=['astar', 'navfn'],

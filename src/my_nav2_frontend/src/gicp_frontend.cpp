@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "my_nav2_frontend/keyframe_submap.hpp"
+#include "my_nav2_interfaces/msg/mapping_keyframe.hpp"
 #include "geometry_msgs/msg/pose.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
@@ -84,6 +85,8 @@ public:
     declare_parameter("submap_max_keyframes", 10);
     declare_parameter("submap_radius", 8.0);
     declare_parameter("submap_voxel_leaf", 0.2);
+    declare_parameter("publish_mapping_keyframes", false);
+    declare_parameter("mapping_keyframe_voxel_leaf", 0.1);
 
     voxel_leaf_ = get_parameter("voxel_leaf").as_double();
     max_correspondence_distance_ = get_parameter("max_correspondence_distance").as_double();
@@ -108,6 +111,14 @@ public:
       throw std::invalid_argument("GICP leaf size, correspondence distance and threads must be positive");
     }
     alignment_mode_ = get_parameter("alignment_mode").as_string();
+    mapping_leaf_ = get_parameter("mapping_keyframe_voxel_leaf").as_double();
+    if (get_parameter("publish_mapping_keyframes").as_bool()) {
+      if (alignment_mode_ != "scan_to_submap" || !std::isfinite(mapping_leaf_) || mapping_leaf_ <= 0) {
+        throw std::invalid_argument("Mapping requires scan_to_submap and a positive mapping leaf size");
+      }
+      mapping_pub_ = create_publisher<my_nav2_interfaces::msg::MappingKeyframe>(
+        "/frontend/mapping_keyframe", rclcpp::QoS(10).transient_local());
+    }
     if (alignment_mode_ != "scan_to_scan" && alignment_mode_ != "scan_to_submap") {
       throw std::invalid_argument("alignment_mode must be scan_to_scan or scan_to_submap");
     }
@@ -201,19 +212,19 @@ private:
     auto cloud = finitePoints(*msg);
     // 车尾会被雷达扫到。这些点固定在车上，不能作为环境约束参与里程计配准。
     auto environment = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+    auto mapping_cloud = mapping_pub_ ? std::make_shared<pcl::PointCloud<pcl::PointXYZ>>() : nullptr;
     environment->reserve(cloud->size());
     for (const auto & point : *cloud) {
       const Eigen::Vector3d base = base_to_lidar_ *
         Eigen::Vector3d(point.x, point.y, point.z);
-      // 平地小车使用离地结构配准，避免稀疏空地上的地面采样圆环压制水平运动。
-      if (base.z() < min_registration_height_) {
-        continue;
-      }
       if ((base.array() >= self_min_.array()).all() &&
         (base.array() <= self_max_.array()).all())
       {
         continue;
       }
+      if (mapping_cloud) {mapping_cloud->push_back(point);}
+      // 建图保留地面；配准仍使用原来的离地结构，导航基线不变。
+      if (base.z() < min_registration_height_) {continue;}
       environment->push_back(point);
     }
     cloud = environment;
@@ -238,7 +249,9 @@ private:
     if (!previous_.cloud) {
       previous_ = current;  // 第一帧只当目标，没有相对运动
       if (submap_) {
-        submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds());
+        if (submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds())) {
+          publishMappingKeyframe(mapping_cloud, msg->header.stamp);
+        }
         submap_->target(accumulated_.translation());
         publishSubmap(msg->header.stamp);
       }
@@ -294,13 +307,34 @@ private:
     last_increment_ = delta;
     previous_dt_ = dt;
     if (submap_) {
-      submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds());
+      if (submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds())) {
+        publishMappingKeyframe(mapping_cloud, msg->header.stamp);
+      }
       submap_->target(accumulated_.translation());
       publishSubmap(msg->header.stamp);
     }
     publish(msg->header.stamp, accumulated_, dt);
     logComparison(previous_, current, delta);
     previous_ = current;
+  }
+
+  void publishMappingKeyframe(
+    const pcl::PointCloud<pcl::PointXYZ>::Ptr & cloud,
+    const builtin_interfaces::msg::Time & stamp)
+  {
+    if (!mapping_pub_) {return;}
+    my_nav2_interfaces::msg::MappingKeyframe keyframe;
+    keyframe.header.stamp = stamp;
+    keyframe.header.frame_id = publish_navigation_odom_ ? odom_frame_ : "lidar_odom";
+    keyframe.id = submap_->keyframes().back().id;
+    // cloud 是雷达点，所以只左乘 E；不能使用底盘位姿的 E*T*E^-1。
+    const Eigen::Isometry3d sensor_pose = publish_navigation_odom_ ?
+      base_to_lidar_ * accumulated_ : accumulated_;
+    keyframe.pose = tf2::toMsg(sensor_pose);
+    pcl::toROSMsg(*downsample(cloud, mapping_leaf_), keyframe.cloud);
+    keyframe.cloud.header.stamp = stamp;
+    keyframe.cloud.header.frame_id = lidar_frame_;
+    mapping_pub_->publish(keyframe);
   }
 
   bool align(
@@ -448,6 +482,7 @@ private:
   Eigen::Vector3d self_min_;
   Eigen::Vector3d self_max_;
   double min_registration_height_{0.05};
+  double mapping_leaf_{0.1};
   std::string alignment_mode_;
   std::unique_ptr<my_nav2_frontend::KeyframeSubmap> submap_;
   small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> submap_registration_;
@@ -470,6 +505,7 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr navigation_odom_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr submap_pub_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr keyframes_pub_;
+  rclcpp::Publisher<my_nav2_interfaces::msg::MappingKeyframe>::SharedPtr mapping_pub_;
   std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;

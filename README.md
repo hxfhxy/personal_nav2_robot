@@ -108,7 +108,60 @@ ros2 launch my_nav2_robot gazebo_sim.launch.py \
 
 两项订阅的 Durability 都是 Transient Local，后开 RViz 也能收到当前数据。单看局部地图时把 RViz 的 Fixed Frame 设为 `odom`；正常导航保持 `map` 即可，RViz 会通过 TF 把 `odom` 下的点云和关键帧变换过来。导航依旧使用平面 `/odom`；关键帧和配准内部保留三维位姿。若单独运行节点并设置 `publish_navigation_odom:=false`，调试话题使用原始 `lidar_odom` 系和雷达位姿。
 
-这是有界的局部里程计地图，尚无回环检测、位姿图优化、全局点云保存、IMU 融合或点云运动去畸变。地面过滤仍针对当前平地小车仿真；上下坡等三维运动需要重新设计该预处理。AMCL 继续负责导航中的全局定位修正。
+这是有界的局部里程计地图。全局点云积累和保存由下面的独立三维建图模块提供；回环检测、位姿图优化、IMU 融合和点云运动去畸变仍未加入。配准的地面过滤针对当前平地小车仿真；上下坡等三维运动需要重新设计该预处理。AMCL 继续负责导航中的全局定位修正。
+
+## 三维点云建图（第一阶段）
+
+重新编译并 source 工作区后，只启动 Gazebo、GICP 和三维建图：
+
+```bash
+colcon build --symlink-install --packages-up-to my_nav2_robot
+source install/setup.bash
+ros2 launch my_nav2_robot mapping_3d.launch.py
+```
+
+该入口不启动 AMCL、二维 SLAM 或 Nav2；RViz 固定在 `odom`，显示 `/mapping/map` 累积点云和 `/mapping/trajectory` 完整关键帧雷达轨迹。手动控制车运动即可积累地图。无窗口测试可追加 `gui:=false rviz:=false`；无 GPU / 显示服务时再追加 `lidar_type:=ray`。
+
+也可以在原来的二维定位导航过程中同步记录三维地图，在原 RViz 中按 By topic 添加 `/mapping/map`：
+
+```bash
+ros2 launch my_nav2_robot full_navigation.launch.py mapping_3d:=true
+```
+
+此时仍由 AMCL 提供 `map → odom`，Nav2 使用原二维栅格和导航配置；建图节点只发布点云和轨迹，不发布 TF、不修改 `/map`。原启动命令默认关闭三维建图。`mapping_3d:=true` 要求 `odom_source:=gicp frontend_mode:=scan_to_submap`，冲突组合会在启动前报错。
+
+建图输入 `/frontend/mapping_keyframe` 将点云、完整三维雷达位姿、编号和采集时间放在同一条消息中。建图点云去掉自车和非有限点，**保留地面**，按 0.1 m 降采样；配准仍沿用原来的离地结构过滤。消息位姿为 `T_odom_lidar`，包含外参杆臂和 z / roll / pitch，建图不会使用平面 `/odom` 代替它。
+
+全局地图按 0.1 m 体素累计质心，默认最多 200 万体素；关键帧点云逐帧落盘，内存保留体素和关键帧位姿 / 文件索引。局部前端仍最多保留 60 帧，早期全局关键帧不会被一起淘汰。收到跳号或前端重启造成的编号冲突时，建图暂停并报错，避免悄悄混入不完整或不同原点的数据；已有地图仍可保存。
+
+`mapping_directory` 可指定一个**尚不存在**的长期归档目录：
+
+```bash
+ros2 launch my_nav2_robot mapping_3d.launch.py \
+  mapping_directory:=$HOME/nav2_maps/session_01
+```
+
+默认创建独立的 `/tmp/my_nav2_mapping_*` 临时会话，实际路径会打印在日志中。临时会话结束前应将快照保存到长期目录。重新启动建图时使用新目录；已有会话不会被覆盖。
+
+保存一个不可变快照（新开终端也需要 source 工作区，并设置同样的 ROS_DOMAIN_ID 和 `ROS_LOCALHOST_ONLY=1`）：
+
+```bash
+ros2 service call /mapping/save_map my_nav2_interfaces/srv/MapFile \
+  "{path: '$HOME/nav2_maps/house_3d_01'}"
+```
+
+快照包含 `map.pcd`、`metadata.yaml` 和 `keyframes/<编号>/{cloud.pcd,pose.yaml}`。点云为 binary_compressed PCD；元数据记录坐标系和体素尺寸，每个关键帧保留传感器坐标系、采集时间和完整位姿，供后续回环 / 后端重建地图使用。保存先取得一致快照，再在独立回调组完成压缩和复制，期间继续融合后续关键帧。使用临时目录，写完才发布完整快照；目标已存在则返回失败，不覆盖已有地图。空请求 `{}` 会保存到本次会话的 `snapshots/map_<帧数>`。
+
+结束仿真后，离线加载查看，无需 Gazebo 或 `/clock`：
+
+```bash
+ros2 launch my_nav2_mapping view_map.launch.py \
+  map_file:=$HOME/nav2_maps/house_3d_01
+```
+
+也支持加载单独的 `map.pcd`，此时通过 `map_frame:=odom` 指定其坐标系。快照目录会自动读取原坐标系。运行中的节点可用 `/mapping/load_map`（同一 MapFile 服务类型）加载；失败保留当前地图，成功进入查看模式、停止接收新关键帧。**加载仅用于查看，不提供重定位或续建**，避免新旧里程计原点混图。
+
+参数位于 `src/my_nav2_mapping/config/mapping_params.yaml`，启动时可用 `mapping_params_file:=...` 指定副本。`mapping_directory` 启动参数优先于 YAML 的 `archive_directory`。当前地图跟随 GICP 局部里程计积累，存在累积漂移；AMCL 不会反向优化归档关键帧，绕回起点时的重影留待后续回环和后端处理。这里也尚未实现三维点云转二维占据栅格。
 
 ## 真值对照模式
 
@@ -160,12 +213,14 @@ ros2 run nav2_map_server map_saver_cli -f /tmp/my_nav2_map
 ## 包与实现
 
 - my_nav2_robot：URDF、地图、launch、Nav2 参数、行为树、RViz。Gazebo 世界直接用 `turtlebot3_gazebo` 提供的 `turtlebot3_house.world`，本仓库不再自带世界文件。
-- my_nav2_frontend：先在底盘坐标系中过滤车身包围盒内的回波和低于 0.05 m 的地面点，再做 PCL VoxelGrid（0.15 m）和 small_gicp 相邻帧配准。这是平地仿真的预处理，相关参数为 min_registration_height、self_filter_min、self_filter_max。订阅队列只保留最新一帧，避免计算繁忙时积压旧位姿。/lidar_odom 保留雷达原始累积位姿用于调试；/odom 是经过外参补偿和平面投影的底盘里程计。失败帧不更新参考帧、不发布新的导航位姿，下一次配准仍相对于最后成功帧。
+- my_nav2_frontend：先在底盘坐标系中过滤自车回波和低于 0.05 m 的地面点，再做 PCL VoxelGrid（0.15 m）和 small_gicp 帧到局部子地图配准，可显式切回帧间模式。这是平地仿真的预处理，相关参数为 min_registration_height、self_filter_min、self_filter_max。订阅队列只保留最新一帧，避免积压旧位姿。/lidar_odom 保留雷达原始三维位姿；/odom 是外参补偿和平面投影后的底盘里程计。失败帧不更新位姿和关键帧、不发布新导航位姿。开启三维建图时另行输出保留地面的关键帧。
+- my_nav2_interfaces：前端与建图之间的 MappingKeyframe 消息，以及保存 / 加载地图的 MapFile 服务。
+- my_nav2_mapping：独立全局体素点云、三维关键帧归档、不可变 PCD 快照、离线查看；不接管导航 TF。
 - my_nav2_planner：八邻域 A*，octile 启发函数，禁止斜穿墙角；代价 ≥253 的已知格子不可走，未知区暂时允许通过。
 - my_nav2_smoother：以原路径点为变量，固定首尾，对参考偏差和二阶差分建立二次代价；x、y 分别用高斯消元求解，然后作为三次 B 样条控制点。曲线碰撞时回退，输出间距 0.1 m。
 - my_nav2_controller：基础 DWA。采样 (vx, wz)、预测 0.8 s 轨迹、撞到致命格的丢掉，剩下的按「离路径多远、沿路径剩余长度、朝向差多少、速度大小」四项加权打分，权重在 `FollowPath` 下面。剩余长度按路径弧长算，不用到终点的直线距离——房子里的路径要绕墙，拐角处直着走反而离终点更远，用直线距离会让车停在拐角。位置进入 `goal_tolerance` 之后停止平移、只原地转到目标朝向，避免在终点附近来回蹭。碰撞检查从轨迹第 1 个点开始（第 0 点是当前位置，算进去会死锁）；车心已在致命格或所有候选都被判撞时进入脱困模式，允许以 `escape_reverse_speed` 倒车并按末端代价下降选方向。碰撞检查中心点用 253、车体轮廓用 254：253 是膨胀带，轮廓点落进去只说明离得近；254 才是真压到障碍。轮廓按 5 cm 在边上插点，避免细桌腿从两个角之间漏过去，`check_footprint: false` 可退回只查中心。代价地图的 `min_obstacle_height` 取 0.25 m（高于车壳顶 0.19 m，滤掉自车回波，桌腿和墙仍在），`obstacle_min_range` 取 0.10 m（否则贴到 0.3 m 内的桌腿会被丢掉）。
 
-GICP 默认保留帧间里程计，可用 `frontend_mode:=scan_to_submap` 开启上述关键帧局部子地图。两种模式均无回环或 IMU 融合；AMCL 的全局修正作用于 map → odom，不会反向优化关键帧。里程计中的固定协方差只是仿真初值，不是完整的不确定度估计。
+GICP 默认使用关键帧局部子地图，可用 `frontend_mode:=scan_to_scan` 切回帧间里程计。两种模式均无回环或 IMU 融合；AMCL 的全局修正作用于 map → odom，不会反向优化关键帧。里程计中的固定协方差只是仿真初值，不是完整的不确定度估计。
 
 ## 验证
 
@@ -175,8 +230,10 @@ GICP 默认保留帧间里程计，可用 `frontend_mode:=scan_to_submap` 开启
 python3 src/my_nav2_frontend/test/test_gicp_odometry.py
 
 # 单元检查 + 两种前端的实际节点回归
-colcon test --packages-select my_nav2_frontend --event-handlers console_direct+
+colcon test --packages-select my_nav2_frontend my_nav2_mapping --event-handlers console_direct+
 colcon test-result --verbose
 ```
 
 节点回归分别运行两种配准模式，不发布 /ground_truth。检查已知运动下的外参补偿、位姿、速度、TF，以及失败恢复、重复 / 逆序时间戳；子地图模式加入 `A → A+B → B → A` 的可见结构变化，最后一步需要历史关键帧才能配准，并检查往返运动、历史淘汰、调试点云坐标和关键帧位姿。单元检查覆盖关键帧阈值、纯旋转、固定系拼接、近邻选择、缓存和容量上限。
+
+建图回归验证完整三维变换、地面保留、自车过滤、超过 60 帧的全局归档、空间体素容量、PCD / 位姿快照往返、迟加入订阅，以及保存 / 加载失败后原地图保持完整。无需 Gazebo。

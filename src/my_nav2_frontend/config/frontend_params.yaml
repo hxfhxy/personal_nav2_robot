@@ -8,3 +8,6 @@ gicp_frontend:
     submap_max_keyframes: 10
     submap_radius: 8.0              # 按关键帧中心距选取，m
     submap_voxel_leaf: 0.2
+    # launch 的 mapping_3d:=true 才启用完整三维建图关键帧输出。
+    publish_mapping_keyframes: false
+    mapping_keyframe_voxel_leaf: 0.1
