@@ -1,35 +1,55 @@
 """View a saved PCD/snapshot without Gazebo, TF publishers or live mapping."""
+import json
 import os
+from pathlib import Path
+
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, OpaqueFunction
-from launch.conditions import IfCondition
-from launch.substitutions import LaunchConfiguration
+from launch.actions import OpaqueFunction, SetEnvironmentVariable
 from launch_ros.actions import Node
+from launch_ros.parameter_descriptions import ParameterValue
 
 
 def _view_setup(context):
-    share = get_package_share_directory('my_nav2_mapping')
-    path = os.path.expanduser(LaunchConfiguration('map_file').perform(context))
-    frame = LaunchConfiguration('map_frame').perform(context)
-    if os.path.isdir(path):
-        with open(os.path.join(path, 'metadata.yaml'), encoding='utf-8') as stream:
+    share = Path(get_package_share_directory('my_nav2_mapping'))
+    config = Path(
+        context.environment.get('MY_NAV2_LAUNCH_CONFIG') or share / 'config/launch.json').resolve()
+    try:
+        settings = json.loads(config.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f'Cannot read {config}: {error}') from error
+    if not isinstance(settings, dict):
+        raise RuntimeError(f'{config} must contain a JSON object.')
+    map_file = settings.get('view_map_file')
+    frame = settings.get('view_map_frame')
+    rviz = settings.get('rviz')
+    local_only = settings.get('local_only')
+    if not isinstance(map_file, str) or not map_file.strip():
+        raise RuntimeError(f'{config}: set "view_map_file" to a snapshot directory or a PCD file.')
+    if not isinstance(frame, str) or not frame.strip() or not isinstance(rviz, bool):
+        raise RuntimeError(f'{config}: set "view_map_frame" to a nonempty string and "rviz" to true or false.')
+    if not isinstance(local_only, bool):
+        raise RuntimeError(f'{config}: "local_only" must be a JSON boolean.')
+    path = config.parent / Path(os.path.expandvars(map_file.strip())).expanduser()
+    if not path.exists():
+        raise RuntimeError(f'{config}: map path does not exist: {path}')
+    if path.is_dir():
+        with (path / 'metadata.yaml').open(encoding='utf-8') as stream:
             frame = yaml.safe_load(stream)['frame_id']
-    return [
+    actions = [
+        SetEnvironmentVariable('ROS_LOCALHOST_ONLY', '1' if local_only else '0'),
         Node(package='my_nav2_mapping', executable='cloud_mapper', name='cloud_mapper',
-             parameters=[{'load_path': path, 'map_frame': frame, 'use_sim_time': False}],
+             parameters=[{'load_path': str(path), 'map_frame': ParameterValue(frame, value_type=str),
+                          'use_sim_time': False}],
              output='screen'),
-        Node(package='rviz2', executable='rviz2',
-             arguments=['-d', os.path.join(share, 'rviz', 'mapping.rviz'), '-f', frame],
-             condition=IfCondition(LaunchConfiguration('rviz')), output='screen'),
     ]
+    if rviz:
+        actions.append(Node(package='rviz2', executable='rviz2',
+                            arguments=['-d', str(share / 'rviz/mapping.rviz'), '-f', frame],
+                            output='screen'))
+    return actions
 
 
 def generate_launch_description():
-    return LaunchDescription([
-        DeclareLaunchArgument('map_file', description='Snapshot directory or PCD path'),
-        DeclareLaunchArgument('map_frame', default_value='odom'),
-        DeclareLaunchArgument('rviz', default_value='true'),
-        OpaqueFunction(function=_view_setup),
-    ])
+    return LaunchDescription([OpaqueFunction(function=_view_setup)])

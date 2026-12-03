@@ -44,6 +44,8 @@ use_system_usb(cloud_mapper)
 install(TARGETS cloud_mapper DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/system_usb" DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY config launch rviz DESTINATION share/${PROJECT_NAME})
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../../config/launch.json"
+  DESTINATION share/${PROJECT_NAME}/config)
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_test REQUIRED)
