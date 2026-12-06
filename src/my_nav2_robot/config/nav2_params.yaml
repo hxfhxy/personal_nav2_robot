@@ -143,11 +143,11 @@ controller_server:
       debug_trajectory_details: True
       min_vel_x: 0.0
       min_vel_y: 0.0
-      max_vel_x: 0.5
+      max_vel_x: 0.4
       max_vel_y: 0.0
-      max_vel_theta: 1.0
+      max_vel_theta: 1.2
       min_speed_xy: 0.0
-      max_speed_xy: 0.5
+      max_speed_xy: 0.4
       min_speed_theta: 0.0
       acc_lim_x: 2.5
       acc_lim_y: 0.0
@@ -155,6 +155,7 @@ controller_server:
       decel_lim_x: -2.5
       decel_lim_y: 0.0
       decel_lim_theta: -3.2
+      window_dt: 0.2          # MyDWAController 动态窗口步长（2.5*0.2=0.5，高速进弯时也可采样到 vx=0 急停转向）
       vx_samples: 20
       vy_samples: 5
       vtheta_samples: 20
@@ -165,15 +166,19 @@ controller_server:
       # general_goal_checker 的 xy_goal_tolerance 一致，否则一个说到了、一个还在转。
       goal_tolerance: 0.25
       goal_yaw_tolerance: 0.10
-      # 车心已在致命格或所有轨迹都被判撞时，允许小幅倒车脱困
+      # 车心已在膨胀带或所有轨迹都被判撞时，允许小幅倒车脱困（仍全程检查车身轮廓防穿墙）
       escape_reverse_speed: 0.25
       # 碰撞检查把车体轮廓也算进去；关掉退回只查中心点
       check_footprint: true
-      # 基础 DWA 的四项权重：离路径、离终点、朝向、速度
+      # 中心与车身轮廓统一使用该未知格通行规则
+      allow_unknown: true
+      # DWA 打分权重：离路径、剩余路程、前瞻朝向、速度和近障代价。
       path_weight: 1.0
       goal_weight: 1.0
       heading_weight: 0.5
+      heading_lookahead: 0.35
       velocity_weight: 0.2
+      obstacle_weight: 0.12
       linear_granularity: 0.05
       angular_granularity: 0.025
       transform_tolerance: 1.0
@@ -206,8 +211,9 @@ local_costmap:
       height: 4
       resolution: 0.05
       transform_tolerance: 1.0
-      # URDF 车体中心在轮轴后 0.08 m，车尾实际到 x=-0.28 m；足迹需覆盖车尾回波。
-      footprint: "[[0.22, 0.21], [0.22, -0.21], [-0.30, -0.21], [-0.30, 0.21]]"
+      # URDF 车体 x ∈ [-0.28, +0.12]（雷达前缘 +0.13）、轮宽 y ∈ [-0.195, +0.195]；
+      # 留约 1~2 cm 安全余量，去掉原来多出 9 cm 的前部虚空足迹以减少窄弯卡角。
+      footprint: "[[0.15, 0.205], [0.15, -0.205], [-0.29, -0.205], [-0.29, 0.205]]"
       plugins: ["static_layer", "obstacle_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
@@ -232,7 +238,7 @@ local_costmap:
           obstacle_min_range: 0.10  # 桌腿在 0.3 m 内也要看得见，否则贴近时会被清掉
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
+        cost_scaling_factor: 5.0
         inflation_radius: 0.55
       always_send_full_costmap: True
 
@@ -244,7 +250,7 @@ global_costmap:
       global_frame: map
       robot_base_frame: base_footprint
       use_sim_time: True
-      footprint: "[[0.22, 0.21], [0.22, -0.21], [-0.30, -0.21], [-0.30, 0.21]]"
+      footprint: "[[0.15, 0.205], [0.15, -0.205], [-0.29, -0.205], [-0.29, 0.205]]"
       resolution: 0.05
       transform_tolerance: 1.0
       track_unknown_space: true
@@ -272,7 +278,7 @@ global_costmap:
           obstacle_min_range: 0.10  # 桌腿在 0.3 m 内也要看得见，否则贴近时会被清掉
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
-        cost_scaling_factor: 3.0
+        cost_scaling_factor: 5.0
         inflation_radius: 0.55
       always_send_full_costmap: True
 
@@ -296,11 +302,11 @@ planner_server:
     planner_plugins: ["GridBased"]
     GridBased:
       plugin: "my_nav2_planner/MyAStarPlanner"
-      # 下面三行是官方 NavfnPlanner 的，只有 launch 传 planner:=navfn 时才用得上
       tolerance: 0.5
-      use_astar: false
+      use_astar: false   # 官方 NavfnPlanner 专用
       allow_unknown: true
-      # lethal_cost: 253   # for MyAStarPlanner
+      # 迷宫拐角给非对称车尾留出转向净空，也避免局部控制器到墙边才尝试转弯。
+      lethal_cost: 125   # MyAStarPlanner 的膨胀格通行阈值
 
 smoother_server:
   ros__parameters:
@@ -317,7 +323,7 @@ smoother_server:
       # 贴近 A* 原始点的权重。
       reference_weight: 1.0
       sample_distance: 0.1
-      lethal_cost: 253
+      lethal_cost: 125   # 与 GridBased 保持一致，平滑时保留拐角净空
 
 behavior_server:
   ros__parameters:
@@ -337,7 +343,7 @@ behavior_server:
       plugin: "nav2_behaviors/AssistedTeleop"
     global_frame: odom
     robot_base_frame: base_footprint
-    transform_tolerance: 0.1
+    transform_tolerance: 1.0
     use_sim_time: true
     simulate_ahead_time: 2.0
     max_rotational_vel: 1.0
@@ -365,8 +371,8 @@ velocity_smoother:
     smoothing_frequency: 20.0
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.5, 0.0, 1.0]
-    min_velocity: [-0.25, 0.0, -1.0]
+    max_velocity: [0.4, 0.0, 1.2]
+    min_velocity: [-0.25, 0.0, -1.2]
     max_accel: [2.5, 0.0, 3.2]
     max_decel: [-2.5, 0.0, -3.2]
     odom_topic: "odom"

@@ -1,10 +1,12 @@
 // 全局规划：栅格 A*。
 // 输入 map 系下的起点、终点位姿，输出 nav_msgs::Path，每个点是格子中心的世界坐标。
-// 只读全局代价地图，不改它；这里不做平滑，折线交给 my_nav2_smoother 变成曲线。
+// 只读全局代价地图（加锁访问，不修改代价地图）；这里不做平滑，折线交给 my_nav2_smoother 变成曲线。
 #include "my_nav2_planner/astar_planner.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
+#include "nav2_util/node_utils.hpp"
 #include "pluginlib/class_list_macros.hpp"
 #include <cmath>
+#include <mutex>
 #include <queue>
 #include <vector>
 #include <limits>
@@ -23,6 +25,23 @@ namespace my_nav2_planner
       auto node = parent.lock();
       clock_ = node->get_clock();
       logger_ = node->get_logger();
+
+      nav2_util::declare_parameter_if_not_declared(
+        node, name + ".allow_unknown", rclcpp::ParameterValue(true));
+      nav2_util::declare_parameter_if_not_declared(
+        node, name + ".lethal_cost",
+        rclcpp::ParameterValue(static_cast<int>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE)));
+      nav2_util::declare_parameter_if_not_declared(
+        node, name + ".tolerance", rclcpp::ParameterValue(0.5));
+
+      node->get_parameter(name + ".allow_unknown", allow_unknown_);
+      int lethal = static_cast<int>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
+      node->get_parameter(name + ".lethal_cost", lethal);
+      lethal_cost_ = static_cast<unsigned char>(std::clamp(lethal, 1, 254));
+      node->get_parameter(name + ".tolerance", tolerance_);
+      if (!std::isfinite(tolerance_) || tolerance_ < 0.0) {
+        tolerance_ = 0.0;
+      }
     }
 
   void MyAStarPlanner::cleanup(){
@@ -43,10 +62,53 @@ namespace my_nav2_planner
     }
     const unsigned char cost = costmap_->getCost(mx,my);
     if(cost==nav2_costmap_2d::NO_INFORMATION){
-      return false;  // 未知区先当可走，否则没扫到的地方永远规划不过去
+      return !allow_unknown_;
     }
-    // 253=贴身膨胀，254=致命障碍，都当墙
-    return cost>=nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+    // 默认 253=贴身膨胀，254=致命障碍，都当墙
+    return cost >= lethal_cost_;
+  }
+
+  bool MyAStarPlanner::findNearestFreeGoal(
+    unsigned int goal_x, unsigned int goal_y,
+    unsigned int & out_x, unsigned int & out_y) const
+  {
+    if (!isBlocked(goal_x, goal_y)) {
+      out_x = goal_x;
+      out_y = goal_y;
+      return true;
+    }
+    if (tolerance_ <= 0.0) {
+      return false;
+    }
+    const double resolution = std::max(costmap_->getResolution(), 1e-3);
+    const int radius = static_cast<int>(std::ceil(tolerance_ / resolution));
+    const int nx = static_cast<int>(costmap_->getSizeInCellsX());
+    const int ny = static_cast<int>(costmap_->getSizeInCellsY());
+    const int gx = static_cast<int>(goal_x);
+    const int gy = static_cast<int>(goal_y);
+
+    double best_dist2 = std::numeric_limits<double>::infinity();
+    bool found = false;
+    for (int dy = -radius; dy <= radius; ++dy) {
+      for (int dx = -radius; dx <= radius; ++dx) {
+        const double dist2 = static_cast<double>(dx * dx + dy * dy);
+        if (dist2 * resolution * resolution > tolerance_ * tolerance_ || dist2 >= best_dist2) {
+          continue;
+        }
+        const int x = gx + dx;
+        const int y = gy + dy;
+        if (x < 0 || y < 0 || x >= nx || y >= ny) {
+          continue;
+        }
+        if (!isBlocked(static_cast<unsigned int>(x), static_cast<unsigned int>(y))) {
+          best_dist2 = dist2;
+          out_x = static_cast<unsigned int>(x);
+          out_y = static_cast<unsigned int>(y);
+          found = true;
+        }
+      }
+    }
+    return found;
   }
 
   nav_msgs::msg::Path MyAStarPlanner::createPlan(
@@ -60,6 +122,13 @@ namespace my_nav2_planner
         RCLCPP_ERROR(logger_, "Start or goal is not in the global frame");
         return path;
       }
+      if (!costmap_) {
+        RCLCPP_ERROR(logger_, "Global costmap is null");
+        return path;
+      }
+      // 读取共享全局代价地图前加锁，防止与 Costmap2DROS 更新线程并发竞争
+      std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(costmap_->getMutex()));
+
       double sx = start.pose.position.x;
       double sy = start.pose.position.y;
       double gx = goal.pose.position.x;
@@ -80,15 +149,33 @@ namespace my_nav2_planner
         RCLCPP_ERROR(logger_, "Start or goal is out of the costmap bounds");
         return path;
       }
-      // 机器人当前格子可能被自己的足迹标成障碍，先清掉才能搜出去
-      costmap_->setCost(smx, smy, nav2_costmap_2d::FREE_SPACE);
-      const auto cells= searchAstar(smx, smy, gmx, gmy);
+      unsigned int target_gmx = gmx;
+      unsigned int target_gmy = gmy;
+      if (!findNearestFreeGoal(gmx, gmy, target_gmx, target_gmy)) {
+        RCLCPP_WARN(logger_, "Goal is blocked and no free cell within tolerance %.2f m", tolerance_);
+        return path;
+      }
+      // 不修改共享代价地图：若起点因定位抖动/贴墙落入受阻格（253/254），在容差内找最近可行格起搜
+      unsigned int search_smx = smx;
+      unsigned int search_smy = smy;
+      const bool start_was_blocked = isBlocked(smx, smy);
+      if (start_was_blocked && !findNearestFreeGoal(smx, smy, search_smx, search_smy)) {
+        RCLCPP_WARN(logger_, "Start is blocked and no free cell within tolerance %.2f m", tolerance_);
+        return path;
+      }
+      const auto cells = searchAstar(search_smx, search_smy, target_gmx, target_gmy);
       if (cells.empty()) {
         RCLCPP_WARN(logger_, "A* failed to find a path");
         return path;
       }
       // 格子序列 Path：每个格子取中心点世界坐标
-      path.poses.reserve(cells.size());
+      path.poses.reserve(cells.size() + (start_was_blocked ? 1 : 0));
+      if (start_was_blocked && (search_smx != smx || search_smy != smy)) {
+        geometry_msgs::msg::PoseStamped start_pose;
+        start_pose.header = path.header;
+        start_pose.pose = start.pose;
+        path.poses.push_back(start_pose);
+      }
       for (size_t i = 0; i < cells.size(); ++i) {
         geometry_msgs::msg::PoseStamped pose;
         pose.header = path.header;
@@ -126,6 +213,26 @@ namespace my_nav2_planner
       if (isBlocked(goal_x, goal_y) && start != goal) {
         return {};  // 终点在墙里直接return
       }
+      // 仅当起点本身在膨胀/受阻格时，允许在起点极小邻域（2 格内）不改地图直接向外脱困，但不穿 254 墙。
+      const bool start_blocked = isBlocked(start_x, start_y);
+      auto is_start_escape_cell = [&](int cx, int cy, int x, int y) {
+        if (!start_blocked) {
+          return false;
+        }
+        if (std::max(std::abs(x - static_cast<int>(start_x)),
+                     std::abs(y - static_cast<int>(start_y))) > 2)
+        {
+          return false;
+        }
+        const unsigned char next_cost = costmap_->getCost(
+          static_cast<unsigned int>(x), static_cast<unsigned int>(y));
+        if (next_cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
+          (next_cost == nav2_costmap_2d::NO_INFORMATION && !allow_unknown_))
+        {
+          return false;
+        }
+        return isBlocked(static_cast<unsigned int>(cx), static_cast<unsigned int>(cy));
+      };
       // 八邻域对角距离octile
       auto heuristic = [&](int x, int y) {
         const int dx = std::abs(x - static_cast<int>(goal_x));
@@ -156,14 +263,32 @@ namespace my_nav2_planner
         for (int k = 0; k < 8; ++k) {
           const int x = cx + dx[k];
           const int y = cy + dy[k];
-          if (!valid(x, y) || isBlocked(x, y)) continue;
-          // 斜走时两侧直邻有墙就剪掉，避免穿墙角
-          if (dx[k] && dy[k] &&
-              (isBlocked(cx + dx[k], cy) || isBlocked(cx, cy + dy[k]))) continue;
+          if (!valid(x, y)) continue;
+          const bool next_blocked = isBlocked(static_cast<unsigned int>(x), static_cast<unsigned int>(y));
+          if (next_blocked && !is_start_escape_cell(cx, cy, x, y)) continue;
+          // 斜走时两侧直邻有墙就剪掉，避免穿墙角（起点正在膨胀格脱困时只拦截 254 真实墙）
+          if (dx[k] && dy[k]) {
+            const bool side1_blocked = isBlocked(static_cast<unsigned int>(cx + dx[k]), static_cast<unsigned int>(cy));
+            const bool side2_blocked = isBlocked(static_cast<unsigned int>(cx), static_cast<unsigned int>(cy + dy[k]));
+            if (cur != start && (side1_blocked || side2_blocked)) continue;
+            if (cur == start &&
+              (costmap_->getCost(static_cast<unsigned int>(cx + dx[k]), static_cast<unsigned int>(cy)) ==
+                nav2_costmap_2d::LETHAL_OBSTACLE ||
+               costmap_->getCost(static_cast<unsigned int>(cx), static_cast<unsigned int>(cy + dy[k])) ==
+                nav2_costmap_2d::LETHAL_OBSTACLE))
+            {
+              continue;
+            }
+          }
           const int nxt = idx(x, y);
           if (closed[nxt]) continue;
-          // 步长 + 一点代价值，让路径更愿意走空地而不是贴膨胀
-          const double tent = g[cur] + step[k] + costmap_->getCost(x, y) / 253.0;
+          // 步长 + 归一化代价值；未知格 (255) 单独给轻度惩罚，避免比贴墙 (252) 更贵
+          const unsigned char cell_cost = costmap_->getCost(
+            static_cast<unsigned int>(x), static_cast<unsigned int>(y));
+          const double cost_penalty = (cell_cost == nav2_costmap_2d::NO_INFORMATION)
+            ? 0.25
+            : static_cast<double>(cell_cost) / static_cast<double>(lethal_cost_);
+          const double tent = g[cur] + step[k] + cost_penalty;
           if (tent >= g[nxt]) continue;  // 没有更优，丢掉
           g[nxt] = tent;
           parent[nxt] = cur;

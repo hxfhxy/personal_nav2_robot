@@ -37,7 +37,7 @@ public:
     const geometry_msgs::msg::PoseStamped & start,
     const geometry_msgs::msg::PoseStamped & goal) override;
 
-private:
+protected:
   nav2_costmap_2d::Costmap2D * costmap_{nullptr};  // 全局代价地图（栅格）
   std::string global_frame_;                       // 一般是 "map"
   std::string name_;                               // 插件实例名，对应 yaml 里 GridBased
@@ -49,9 +49,16 @@ private:
   unsigned int start_x, unsigned int start_y,
   unsigned int goal_x, unsigned int goal_y);
 
-  // 格子是否不可走：越界、致命障碍、膨胀层都算挡住。未知格子暂当可走。
+  // 格子是否不可走：越界、致命障碍、膨胀层都算挡住；未知格由 allow_unknown_ 控制。
   bool isBlocked(unsigned int mx, unsigned int my) const;
+  // 若目标格被挡住且 tolerance_ > 0，在容差半径内寻找最近的可行目标格。
+  bool findNearestFreeGoal(
+    unsigned int goal_x, unsigned int goal_y,
+    unsigned int & out_x, unsigned int & out_y) const;
 
+  bool allow_unknown_{true};
+  unsigned char lethal_cost_{253};
+  double tolerance_{0.5};
 };
 
 }  // namespace my_nav2_planner

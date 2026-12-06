@@ -37,7 +37,7 @@ public:
     if (load.empty()) {
       session_ = std::make_unique<MappingSession>(frame_, leaf, max_points_, archive);
       input_ = create_subscription<my_nav2_interfaces::msg::MappingKeyframe>(
-        "/frontend/mapping_keyframe", rclcpp::QoS(10).transient_local(),
+        "/frontend/mapping_keyframe", rclcpp::QoS(100).transient_local(),
         std::bind(&CloudMapper::onKeyframe, this, std::placeholders::_1));
       RCLCPP_INFO(get_logger(), "3D mapping in %s; keyframes archived at %s",
         frame_.c_str(), session_->directory().c_str());
@@ -147,8 +147,14 @@ private:
       cache_dirty_ = true;
       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 2000,
         "3D map: %zu archived keyframes, %zu voxels", session_->keyframes().size(), session_->pointCount());
-    } catch (const std::exception & ex) {
+    } catch (const std::invalid_argument & ex) {
       RCLCPP_ERROR(get_logger(), "Keyframe %lu rejected: %s", msg->id, ex.what());
+    } catch (const std::runtime_error & ex) {
+      paused_ = true;
+      RCLCPP_ERROR(get_logger(), "3D mapping paused at keyframe %lu: %s", msg->id, ex.what());
+    } catch (const std::exception & ex) {
+      paused_ = true;
+      RCLCPP_ERROR(get_logger(), "3D mapping paused at keyframe %lu: %s", msg->id, ex.what());
     }
   }
 

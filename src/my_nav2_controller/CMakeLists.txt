@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.10)
 project(my_nav2_controller)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+set(CMAKE_CXX_STANDARD 17)
+
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
 endif()
@@ -55,5 +60,12 @@ install(DIRECTORY include/
 ament_export_include_directories(include)
 ament_export_libraries(${PROJECT_NAME}_lib)
 ament_export_dependencies(${dependencies})
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_dwa_controller test/test_dwa_controller.cpp)
+  target_link_libraries(test_dwa_controller ${PROJECT_NAME}_lib)
+  ament_target_dependencies(test_dwa_controller ${dependencies})
+endif()
 
 ament_package()

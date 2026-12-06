@@ -70,69 +70,90 @@ void MyQpSmoother::deactivate()
   RCLCPP_INFO(logger_, "Deactivating plugin %s of type MyQpSmoother", name_.c_str());
 }
 
-// 高斯消元。h 按值传来，消元时会被改掉。
-bool MyQpSmoother::solveLinear(
-  std::vector<std::vector<double>> h,
-  std::vector<double> rhs,
+// 带状 Cholesky（L L^T）解对称正定五对角线性系统 H y = rhs，复杂度 O(n)。
+// diag0[i] = H(i,i), diag1[i] = H(i,i-1) (i>=1), diag2[i] = H(i,i-2) (i>=2)。
+bool MyQpSmoother::solvePentadiagonal(
+  const std::vector<double> & diag0,
+  const std::vector<double> & diag1,
+  const std::vector<double> & diag2,
+  const std::vector<double> & rhs,
   std::vector<double> & y) const
 {
-  const int n = static_cast<int>(rhs.size());
-  y.assign(static_cast<size_t>(n), 0.0);
+  const size_t n = rhs.size();
+  y.assign(n, 0.0);
   if (n == 0) {
     return true;  // 没有未知数
   }
 
-  for (int col = 0; col < n; ++col) {
-    int pivot = col;
-    double best = std::abs(h[static_cast<size_t>(col)][static_cast<size_t>(col)]);
-    for (int row = col + 1; row < n; ++row) {
-      const double value = std::abs(h[static_cast<size_t>(row)][static_cast<size_t>(col)]);
-      if (value > best) {
-        best = value;
-        pivot = row;  // 这一列绝对值最大的当主元
+  std::vector<double> l0(n, 0.0);
+  std::vector<double> l1(n, 0.0);
+  std::vector<double> l2(n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    if (i >= 2) {
+      l2[i] = diag2[i] / l0[i - 2];
+    }
+    if (i >= 1) {
+      double sum = diag1[i];
+      if (i >= 2) {
+        sum -= l2[i] * l1[i - 1];
       }
+      l1[i] = sum / l0[i - 1];
     }
-    if (best < 1e-12) {
-      return false;  // 矩阵奇异，解不了
+    double d = diag0[i];
+    if (i >= 1) {
+      d -= l1[i] * l1[i];
     }
-    if (pivot != col) {
-      std::swap(h[static_cast<size_t>(pivot)], h[static_cast<size_t>(col)]);
-      std::swap(rhs[static_cast<size_t>(pivot)], rhs[static_cast<size_t>(col)]);  // 行和右端一起换
+    if (i >= 2) {
+      d -= l2[i] * l2[i];
     }
-    const double diag = h[static_cast<size_t>(col)][static_cast<size_t>(col)];
-    for (int row = col + 1; row < n; ++row) {
-      const double factor = h[static_cast<size_t>(row)][static_cast<size_t>(col)] / diag;
-      for (int c = col; c < n; ++c) {
-        h[static_cast<size_t>(row)][static_cast<size_t>(c)] -=
-          factor * h[static_cast<size_t>(col)][static_cast<size_t>(c)];  // 消掉这一列
-      }
-      rhs[static_cast<size_t>(row)] -= factor * rhs[static_cast<size_t>(col)];
+    if (!std::isfinite(d) || d <= 1e-12) {
+      return false;  // 矩阵非正定或奇异
     }
+    l0[i] = std::sqrt(d);
   }
 
-  for (int row = n - 1; row >= 0; --row) {
-    double sum = rhs[static_cast<size_t>(row)];
-    for (int c = row + 1; c < n; ++c) {
-      sum -= h[static_cast<size_t>(row)][static_cast<size_t>(c)] * y[static_cast<size_t>(c)];  // 减去已经求出来的
+  // 前代解 L z = rhs
+  std::vector<double> z(n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    double sum = rhs[i];
+    if (i >= 1) {
+      sum -= l1[i] * z[i - 1];
     }
-    y[static_cast<size_t>(row)] = sum / h[static_cast<size_t>(row)][static_cast<size_t>(row)];  // 回代
+    if (i >= 2) {
+      sum -= l2[i] * z[i - 2];
+    }
+    z[i] = sum / l0[i];
+  }
+
+  // 回代解 L^T y = z
+  for (size_t rev = n; rev-- > 0; ) {
+    double sum = z[rev];
+    if (rev + 1 < n) {
+      sum -= l1[rev + 1] * y[rev + 1];
+    }
+    if (rev + 2 < n) {
+      sum -= l2[rev + 2] * y[rev + 2];
+    }
+    y[rev] = sum / l0[rev];
   }
   return true;
 }
 
 bool MyQpSmoother::solveAxis(const std::vector<double> & ref, std::vector<double> & out) const
 {
-  const int n = static_cast<int>(ref.size());//路径总点数
+  const int n = static_cast<int>(ref.size());  // 路径总点数
   const int k = n - 2;  // 去掉固定的首尾，剩下的才是未知数
   if (k <= 0) {
     out = ref;
     return true;  // 没有中间点
   }
 
-  // 代价是 w*s^2。H 是 Hessian，g 是线性项，后面解 H y = -g
-  std::vector<std::vector<double>> h(static_cast<size_t>(k), std::vector<double>(static_cast<size_t>(k), 0.0));
+  // 代价是 w*s^2。二阶差分 Hessian 为对称五对角带状矩阵（带宽=2），只存下三角三条对角线。
+  std::vector<double> diag0(static_cast<size_t>(k), 0.0);
+  std::vector<double> diag1(static_cast<size_t>(k), 0.0);
+  std::vector<double> diag2(static_cast<size_t>(k), 0.0);
   std::vector<double> g(static_cast<size_t>(k), 0.0);
-  // 把 w*(coeff·y + constant)^2 累进 H 和 g
+  // 把 w*(coeff·y + constant)^2 累进带状 H 和 g
   auto add_square = [&](const std::vector<std::pair<int, double>> & terms, double constant, double weight) {
       if (weight == 0.0) {
         return;
@@ -140,8 +161,18 @@ bool MyQpSmoother::solveAxis(const std::vector<double> & ref, std::vector<double
       for (const auto & a : terms) {
         g[static_cast<size_t>(a.first)] += 2.0 * weight * a.second * constant;  // 线性项
         for (const auto & b : terms) {
-          h[static_cast<size_t>(a.first)][static_cast<size_t>(b.first)] +=
-            2.0 * weight * a.second * b.second;  // 二次项
+          if (b.first > a.first) {
+            continue;  // 只填下三角
+          }
+          const int diff = a.first - b.first;
+          const double value = 2.0 * weight * a.second * b.second;
+          if (diff == 0) {
+            diag0[static_cast<size_t>(a.first)] += value;
+          } else if (diff == 1) {
+            diag1[static_cast<size_t>(a.first)] += value;
+          } else if (diff == 2) {
+            diag2[static_cast<size_t>(a.first)] += value;
+          }
         }
       }
     };
@@ -173,7 +204,7 @@ bool MyQpSmoother::solveAxis(const std::vector<double> & ref, std::vector<double
     rhs[static_cast<size_t>(i)] = -g[static_cast<size_t>(i)];  // H y = -g
   }
   std::vector<double> y;
-  if (!solveLinear(std::move(h), std::move(rhs), y)) {
+  if (!solvePentadiagonal(diag0, diag1, diag2, rhs, y)) {
     return false;
   }
 
@@ -236,7 +267,8 @@ bool MyQpSmoother::polylineBlocked(
 std::vector<Point2D> MyQpSmoother::blend(
   const nav2_costmap_2d::Costmap2D * costmap,
   const std::vector<Point2D> & smoothed,
-  const std::vector<Point2D> & reference) const
+  const std::vector<Point2D> & reference,
+  const std::function<bool()> & expired) const
 {
   if (smoothed.size() != reference.size() || smoothed.empty()) {
     return reference;
@@ -253,6 +285,9 @@ std::vector<Point2D> MyQpSmoother::blend(
   double blocked = 1.0;   // 目前知道会撞的混合比例
   std::vector<Point2D> best = reference;
   for (int iteration = 0; iteration < 12; ++iteration) {
+    if (expired && expired()) {
+      break;
+    }
     const double alpha = 0.5 * (feasible + blocked);  // alpha=1 是纯 QP，0 是原路径
     std::vector<Point2D> mixed;
     mixed.reserve(smoothed.size());
@@ -290,6 +325,10 @@ std::vector<Point2D> MyQpSmoother::resample(const std::vector<Point2D> & points)
     const double uy = dy / length;
     double traveled = 0.0;
     double step = sample_distance_ - leftover;  // 先补上一段欠的间距
+    if (step > length) {
+      leftover += length;  // 整段不足剩余间距，累加到下一段
+      continue;
+    }
     while (traveled + step <= length) {
       traveled += step;
       out.push_back(Point2D{
@@ -328,45 +367,41 @@ std::vector<double> clampedKnots(int count, int degree)
   return knots;
 }
 
-// Cox-de Boor。分母为 0 的项丢掉。u 等于最后一个结点时算进最后一段。
-double bsplineBasis(int i, int degree, double u, const std::vector<double> & knots)
-{
-  if (degree == 0) {
-    const double left = knots[static_cast<size_t>(i)];
-    const double right = knots[static_cast<size_t>(i + 1)];
-    if (left <= u && u < right) {
-      return 1.0;
-    }
-    if (u == knots.back() && left < right && right == knots.back()) {
-      return 1.0;  // 终点落在半开区间外面，补进最后一段
-    }
-    return 0.0;
-  }
-  double value = 0.0;
-  const double left_span = knots[static_cast<size_t>(i + degree)] - knots[static_cast<size_t>(i)];
-  if (left_span > 1e-12) {
-    value += (u - knots[static_cast<size_t>(i)]) / left_span *
-      bsplineBasis(i, degree - 1, u, knots);
-  }
-  const double right_span =
-    knots[static_cast<size_t>(i + degree + 1)] - knots[static_cast<size_t>(i + 1)];
-  if (right_span > 1e-12) {
-    value += (knots[static_cast<size_t>(i + degree + 1)] - u) / right_span *
-      bsplineBasis(i + 1, degree - 1, u, knots);
-  }
-  return value;
-}
-
+// 迭代 de Boor 算法：单点求值只涉及当前结点区间的 degree+1 个控制点，复杂度 O(1)。
 Point2D evalBspline(
   const std::vector<Point2D> & controls, double u, const std::vector<double> & knots, int degree)
 {
-  Point2D point{0.0, 0.0};
-  for (int i = 0; i < static_cast<int>(controls.size()); ++i) {
-    const double weight = bsplineBasis(i, degree, u, knots);
-    point.x += weight * controls[static_cast<size_t>(i)].x;
-    point.y += weight * controls[static_cast<size_t>(i)].y;
+  const int n = static_cast<int>(controls.size());
+  int span = degree;
+  if (u >= knots[static_cast<size_t>(n)]) {
+    span = n - 1;
+  } else {
+    span = std::clamp(degree + static_cast<int>(std::floor(u)), degree, n - 1);
+    while (span + 1 < n && u >= knots[static_cast<size_t>(span + 1)]) {
+      ++span;
+    }
+    while (span > degree && u < knots[static_cast<size_t>(span)]) {
+      --span;
+    }
   }
-  return point;
+
+  std::vector<Point2D> d(static_cast<size_t>(degree) + 1);
+  for (int j = 0; j <= degree; ++j) {
+    d[static_cast<size_t>(j)] = controls[static_cast<size_t>(span - degree + j)];
+  }
+  for (int r = 1; r <= degree; ++r) {
+    for (int j = degree; j >= r; --j) {
+      const double left = knots[static_cast<size_t>(span - degree + j)];
+      const double right = knots[static_cast<size_t>(span + 1 + j - r)];
+      const double denom = right - left;
+      const double alpha = (denom > 1e-12) ? (u - left) / denom : 0.0;
+      d[static_cast<size_t>(j)].x =
+        (1.0 - alpha) * d[static_cast<size_t>(j - 1)].x + alpha * d[static_cast<size_t>(j)].x;
+      d[static_cast<size_t>(j)].y =
+        (1.0 - alpha) * d[static_cast<size_t>(j - 1)].y + alpha * d[static_cast<size_t>(j)].y;
+    }
+  }
+  return d[static_cast<size_t>(degree)];
 }
 
 }  // namespace
@@ -477,7 +512,7 @@ bool MyQpSmoother::smooth(
       // 地图还没到，先不查碰撞
     }
   }
-  const auto controls = blend(costmap, smoothed, reference);  // 这些点是 B 样条控制点，曲线不一定穿过中间点
+  const auto controls = blend(costmap, smoothed, reference, expired);  // 这些点是 B 样条控制点，曲线不一定穿过中间点
   auto samples = sampleCurve(controls);
   if (polylineBlocked(costmap, samples)) {
     samples = resample(reference);  // 曲线鼓进墙里，退回 A* 折线

@@ -1,23 +1,29 @@
 """Build the simulation and navigation launch actions from config/launch.json."""
 
+import errno
 import json
 import math
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
+import socket
 import tempfile
+from uuid import uuid4
 
 import yaml
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
     AppendEnvironmentVariable, IncludeLaunchDescription, LogInfo, OpaqueFunction,
-    SetEnvironmentVariable, TimerAction,
+    RegisterEventHandler, SetEnvironmentVariable, TimerAction,
 )
+from launch.event_handlers import OnProcessExit
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command
-from launch_ros.actions import Node
+from launch_ros.actions import LifecycleNode, Node
+from launch_ros.event_handlers import OnStateTransition
 from launch_ros.parameter_descriptions import ParameterValue
 
 
@@ -52,9 +58,21 @@ _PATHS = (
 _SPAWN = ('x_pose', 'y_pose', 'z_pose')
 
 
+_JSONC_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+
+
+def _strip_json_comments(text):
+    def replace(match):
+        token = match.group(0)
+        return token if token.startswith('"') else '\n' * token.count('\n')
+
+    return _JSONC_TOKEN.sub(replace, text)
+
+
 def _read_settings(path):
     try:
-        settings = json.loads(path.read_text(encoding='utf-8-sig'))
+        raw = path.read_text(encoding='utf-8-sig')
+        settings = json.loads(_strip_json_comments(raw))
     except (OSError, ValueError) as error:
         raise RuntimeError(f'Cannot read {path}: {error}') from error
     if not isinstance(settings, dict):
@@ -143,6 +161,56 @@ def _rviz(config, use_sim_time):
                 arguments=['-d', str(config)], parameters=[{'use_sim_time': use_sim_time}])
 
 
+def _live_mapping_rviz_config(share, *, navigation):
+    nav_config = yaml.safe_load((share / 'rviz/nav2.rviz').read_text(encoding='utf-8'))
+    mapping_path = Path(get_package_share_directory('my_nav2_mapping')) / 'rviz/mapping.rviz'
+    mapping_config = yaml.safe_load(mapping_path.read_text(encoding='utf-8'))
+    nav_view = nav_config['Visualization Manager']
+    mapping_view = mapping_config['Visualization Manager']
+
+    if navigation:
+        views = nav_view['Views']
+        top_down = {**views['Current'], 'Angle': 0.0, 'Scale': 65.0}
+        orbit_3d = {
+            **mapping_view['Views']['Current'],
+            'Distance': 13.0,
+            'Pitch': 0.72,
+            'Yaw': -1.0,
+            'Target Frame': '<Fixed Frame>',
+        }
+        # 导航 + 三维建图默认直接进入可自由旋转的 3D Orbit 视角，Nav2 Goal 仍可直接点地面下发目标。
+        views['Current'] = {**orbit_3d, 'Name': 'Current View'}
+        views['Saved'] = (views.get('Saved') or []) + [
+            {**orbit_3d, 'Name': '3D Point Cloud'},
+            {**top_down, 'Name': '2D Navigation'},
+        ]
+        nav_config.setdefault('Window Geometry', {}).update({'Hide Right Dock': False})
+        nav_config['Window Geometry'].setdefault('Views', {})['collapsed'] = False
+        # 调淡 2D 占据栅格并隐藏代价地图叠加，让立体 Z 轴着色三维点云清晰呈现。
+        for display in nav_view['Displays']:
+            if display.get('Class') == 'rviz_default_plugins/Map' and display.get('Name') == 'Map':
+                display.update(Alpha=0.35, **{'Draw Behind': True})
+            for sub in display.get('Displays', []):
+                if sub.get('Name') in ('Global Costmap', 'Local Costmap'):
+                    sub.update(Enabled=False, Value=False)
+        for display in mapping_view['Displays']:
+            if display.get('Topic', {}).get('Value', '').startswith('/mapping/'):
+                item = dict(display)
+                if item.get('Name') == 'Global 3D Map':
+                    item['Size (Pixels)'] = 4
+                nav_view['Displays'].append(item)
+        config = nav_config
+    else:
+        robot_model = next(display for display in nav_view['Displays']
+                           if display['Class'] == 'rviz_default_plugins/RobotModel')
+        mapping_view['Displays'].insert(1, robot_model)
+        config = mapping_config
+
+    cached = Path(tempfile.mkdtemp(prefix='my_nav2_rviz_')) / 'live_mapping.rviz'
+    cached.write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
+    return cached
+
+
 def _robot_description(share, lidar_type):
     xacro = shlex.quote(str(share / 'urdf/robot.urdf.xacro'))
     return ParameterValue(Command(['xacro ', xacro, ' lidar_type:=', lidar_type]), value_type=str)
@@ -160,6 +228,22 @@ def _display_actions(settings, share):
     return actions
 
 
+def _gazebo_master_uri(configured_uri):
+    if configured_uri.rstrip('/') not in ('', 'http://localhost:11345', 'http://127.0.0.1:11345'):
+        return configured_uri
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        # Gazebo Classic binds its master port on all IPv4 interfaces.
+        try:
+            probe.bind(('', 11345))
+        except OSError as error:
+            if error.errno != errno.EADDRINUSE:
+                raise
+            probe.bind(('', 0))
+        port = probe.getsockname()[1]
+    return f'http://127.0.0.1:{port}'
+
+
 def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
     use_sim_time = settings['use_sim_time']
     clock = {'use_sim_time': use_sim_time}
@@ -171,11 +255,10 @@ def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
         AppendEnvironmentVariable('GAZEBO_RESOURCE_PATH', '/usr/share/gazebo-11'),
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(gazebo / 'launch/gzserver.launch.py')),
-            launch_arguments={'world': world, 'pause': 'false', 'verbose': 'false'}.items()),
+            launch_arguments={
+                'world': world, 'pause': 'false', 'verbose': 'true', 'server_required': 'true',
+            }.items()),
     ]
-    if settings['gui']:
-        actions.append(IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(str(gazebo / 'launch/gzclient.launch.py'))))
     description = _robot_description(share, settings['lidar_type'])
     actions.append(Node(
         package='robot_state_publisher', executable='robot_state_publisher', output='screen',
@@ -202,12 +285,19 @@ def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
             parameters=[params, {**clock,
                                  'archive_directory': _path(settings['mapping_directory'], config_dir)}],
             output='screen'))
-    actions.append(Node(
+    spawn_entity = Node(
         package='gazebo_ros', executable='spawn_entity.py', output='screen',
         arguments=['-topic', 'robot_description', '-entity', 'my_nav2_robot',
                    '-x', str(settings['x_pose']), '-y', str(settings['y_pose']),
                    '-z', str(settings['z_pose']), '-timeout', '120'],
-        parameters=[clock]))
+        parameters=[clock])
+    if settings['gui']:
+        gui = IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(gazebo / 'launch/gzclient.launch.py')))
+        actions.append(RegisterEventHandler(OnProcessExit(
+            target_action=spawn_entity,
+            on_exit=lambda event, _: [gui] if event.returncode == 0 else [])))
+    actions.append(spawn_entity)
     return actions
 
 
@@ -217,34 +307,43 @@ def _navigation_actions(settings, share, config_dir):
     use_sim_time = settings['use_sim_time']
     launch_args = {'use_sim_time': str(use_sim_time).lower(),
                    'params_file': params_file, 'autostart': 'true'}
-    actions = []
-    delayed = []
-    if settings['slam']:
-        delayed.append(IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(str(nav2 / 'slam_launch.py')),
-            launch_arguments=launch_args.items()))
-    else:
-        delayed.append(Node(package='nav2_map_server', executable='map_server', name='map_server',
-                            output='screen', parameters=[params_file]))
-        lifecycle_nodes = ['map_server']
-        if settings['localization'] == 'amcl':
-            delayed.append(Node(package='nav2_amcl', executable='amcl', name='amcl',
-                                output='screen', parameters=[params_file]))
-            lifecycle_nodes.append('amcl')
-        else:
-            actions.append(Node(
-                package='tf2_ros', executable='static_transform_publisher', name='static_map_to_odom',
-                arguments=['--frame-id', 'map', '--child-frame-id', 'odom'],
-                parameters=[{'use_sim_time': use_sim_time}]))
-        delayed.append(Node(
-            package='nav2_lifecycle_manager', executable='lifecycle_manager',
-            name='lifecycle_manager_localization', output='screen',
-            parameters=[{'use_sim_time': use_sim_time, 'autostart': True,
-                         'node_names': lifecycle_nodes}]))
-    delayed.append(IncludeLaunchDescription(
+    navigation = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(str(nav2 / 'navigation_launch.py')),
-        launch_arguments={**launch_args, 'use_composition': 'False'}.items()))
-    actions.append(TimerAction(period=5.0, actions=delayed))
+        launch_arguments={**launch_args, 'use_composition': 'False'}.items())
+    if settings['slam']:
+        slam = IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(nav2 / 'slam_launch.py')),
+            launch_arguments=launch_args.items())
+        return [TimerAction(period=5.0, actions=[slam, navigation])]
+
+    actions = []
+    map_server = LifecycleNode(
+        package='nav2_map_server', executable='map_server', name='map_server', namespace='',
+        output='screen', parameters=[params_file])
+    localizers = [map_server]
+    lifecycle_nodes = ['map_server']
+    if settings['localization'] == 'amcl':
+        localizers.append(LifecycleNode(
+            package='nav2_amcl', executable='amcl', name='amcl', namespace='',
+            output='screen', parameters=[params_file]))
+        lifecycle_nodes.append('amcl')
+    else:
+        actions.append(Node(
+            package='tf2_ros', executable='static_transform_publisher', name='static_map_to_odom',
+            arguments=['--frame-id', 'map', '--child-frame-id', 'odom'],
+            parameters=[{'use_sim_time': use_sim_time}]))
+    localization_manager = Node(
+        package='nav2_lifecycle_manager', executable='lifecycle_manager',
+        name='lifecycle_manager_localization', output='screen',
+        parameters=[{'use_sim_time': use_sim_time, 'autostart': True,
+                     'node_names': lifecycle_nodes}])
+    # Start the costmaps once the nodes that provide the static map and localization are up.
+    actions.append(RegisterEventHandler(OnStateTransition(
+        target_lifecycle_node=localizers[-1], goal_state='active', entities=[navigation],
+        handle_once=True)))
+    actions.append(TimerAction(period=5.0, actions=[
+        *localizers, TimerAction(period=1.0, actions=[localization_manager]),
+    ]))
     return actions
 
 
@@ -280,6 +379,14 @@ def _launch_setup(context, mode_override):
             settings['localization'] == 'ground_truth' and odom_source != 'ground_truth'):
         raise RuntimeError(f'{config_path}: "localization": "ground_truth" requires '
                            '"odom_source": "ground_truth".')
+    master_uri = _gazebo_master_uri(context.environment.get('GAZEBO_MASTER_URI', ''))
+    # Classic 11 serves scene information over Ignition Transport, outside the master port.
+    partition = f'my_nav2_robot_{uuid4().hex}'
+    actions.extend([
+        LogInfo(msg=f'Gazebo master: {master_uri} (IGN_PARTITION={partition})'),
+        SetEnvironmentVariable('GAZEBO_MASTER_URI', master_uri),
+        SetEnvironmentVariable('IGN_PARTITION', partition),
+    ])
     actions.extend(_gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled))
     if mode == 'navigation':
         localization = '2D SLAM' if settings['slam'] else settings['localization']
@@ -288,11 +395,13 @@ def _launch_setup(context, mode_override):
             msg=f'Odometry: {odom_source}; localization: {localization}; plugins: {plugins}; '
                 f'3D mapping: {mapping_enabled}'))
         if settings['rviz']:
-            actions.append(_rviz(share / 'rviz/nav2.rviz', settings['use_sim_time']))
+            rviz_config = (_live_mapping_rviz_config(share, navigation=True)
+                           if mapping_enabled else share / 'rviz/nav2.rviz')
+            actions.append(_rviz(rviz_config, settings['use_sim_time']))
         actions.extend(_navigation_actions(settings, share, config_dir))
     elif mode == 'mapping_3d' and settings['rviz']:
-        mapper = Path(get_package_share_directory('my_nav2_mapping'))
-        actions.append(_rviz(mapper / 'rviz/mapping.rviz', settings['use_sim_time']))
+        actions.append(_rviz(
+            _live_mapping_rviz_config(share, navigation=False), settings['use_sim_time']))
     elif mode == 'simulation' and settings['simulation_rviz']:
         actions.append(_rviz(share / 'rviz/model.rviz', settings['use_sim_time']))
     return actions

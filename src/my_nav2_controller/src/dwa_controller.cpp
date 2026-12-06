@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <mutex>
 
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_util/node_utils.hpp"
@@ -28,7 +29,8 @@ void MyDWAController::configure(
   tf_ = tf;
   costmap_ros_ = costmap_ros;
   costmap_ = costmap_ros->getCostmap();  // 真正的二维栅格，碰撞检查用这块
-  // 车体轮廓多边形顶点，按 8 cm 在边上插点：只查四个角的话，细桌腿可能从两个角之间穿过去
+  // 车体轮廓多边形顶点，按 5 cm 在边上插点：只查四个角的话，细桌腿可能从两个角之间穿过去
+  footprint_.clear();
   const auto vertices = costmap_ros->getRobotFootprint();
   for (size_t i = 0; i < vertices.size(); ++i) {
     const auto & a = vertices[i];
@@ -53,7 +55,10 @@ void MyDWAController::configure(
   declare("min_vel_x", 0.0);
   declare("max_vel_theta", 1.0);
   declare("acc_lim_x", 2.5);
+  declare("decel_lim_x", -2.5);
   declare("acc_lim_theta", 3.2);
+  declare("decel_lim_theta", -3.2);
+  declare("window_dt", 0.1);
   declare("sim_time", 0.8);
   declare("sim_granularity", 0.05);
   declare("vx_samples", 20);
@@ -63,16 +68,22 @@ void MyDWAController::configure(
   declare("goal_yaw_tolerance", 0.10);
   declare("escape_reverse_speed", 0.25);
   declare("check_footprint", true);
+  declare("allow_unknown", true);
   declare("path_weight", 1.0);
   declare("goal_weight", 1.0);
   declare("heading_weight", 0.5);
+  declare("heading_lookahead", 0.35);
   declare("velocity_weight", 0.2);
+  declare("obstacle_weight", 0.05);
 
   node->get_parameter(name + ".max_vel_x", max_vel_x_);
   node->get_parameter(name + ".min_vel_x", min_vel_x_);
   node->get_parameter(name + ".max_vel_theta", max_vel_theta_);
   node->get_parameter(name + ".acc_lim_x", acc_lim_x_);
+  node->get_parameter(name + ".decel_lim_x", decel_lim_x_);
   node->get_parameter(name + ".acc_lim_theta", acc_lim_theta_);
+  node->get_parameter(name + ".decel_lim_theta", decel_lim_theta_);
+  node->get_parameter(name + ".window_dt", window_dt_);
   node->get_parameter(name + ".sim_time", sim_time_);
   node->get_parameter(name + ".sim_granularity", sim_granularity_);
   node->get_parameter(name + ".vx_samples", vx_samples_);
@@ -84,10 +95,17 @@ void MyDWAController::configure(
   node->get_parameter(name + ".goal_yaw_tolerance", goal_yaw_tolerance_);
   node->get_parameter(name + ".escape_reverse_speed", escape_reverse_speed_);
   node->get_parameter(name + ".check_footprint", check_footprint_);
+  node->get_parameter(name + ".allow_unknown", allow_unknown_);
   node->get_parameter(name + ".path_weight", path_weight_);
   node->get_parameter(name + ".goal_weight", goal_weight_);
   node->get_parameter(name + ".heading_weight", heading_weight_);
+  node->get_parameter(name + ".heading_lookahead", heading_lookahead_);
   node->get_parameter(name + ".velocity_weight", velocity_weight_);
+  node->get_parameter(name + ".obstacle_weight", obstacle_weight_);
+  heading_lookahead_ = std::max(0.0, heading_lookahead_);
+  window_dt_ = std::max(window_dt_, 1e-3);
+  sim_time_ = std::max(sim_time_, 1e-3);
+  sim_granularity_ = std::max(sim_granularity_, 1e-3);
   speed_limit_ = max_vel_x_;  // 没收到外部限速前，上沿就是最大线速度
 
   RCLCPP_INFO(logger_, "Configuring plugin %s of type MyDWAController", name_.c_str());
@@ -116,10 +134,13 @@ void MyDWAController::setPlan(const nav_msgs::msg::Path & path)
 
 void MyDWAController::setSpeedLimit(const double & speed_limit, const bool & percentage)
 {
-  if (percentage) {
-    speed_limit_ = max_vel_x_ * speed_limit / 100.0;  // 这时传进来的是百分比，不是 m/s
+  if (speed_limit == 0.0) {
+    // Nav2 NO_SPEED_LIMIT 约定：传入 0 表示解除外部限速，恢复默认上限。
+    speed_limit_ = max_vel_x_;
+  } else if (percentage) {
+    speed_limit_ = std::clamp(max_vel_x_ * speed_limit / 100.0, 0.0, max_vel_x_);
   } else {
-    speed_limit_ = speed_limit;
+    speed_limit_ = std::clamp(speed_limit, 0.0, max_vel_x_);
   }
 }
 
@@ -148,8 +169,9 @@ double MyDWAController::normAngle(double angle)
   return angle;
 }
 
-// 整条路径逐段投影，取最近的一段。路径不长（几十个点），每周期全扫一遍没问题。
-MyDWAController::PathMatch MyDWAController::matchPath(double x, double y) const
+// 在 [min_s, max_s] 弧长窗口内逐段投影，避免窄迷宫折返处跨墙误匹配到后续路段。
+MyDWAController::PathMatch MyDWAController::matchPath(
+  double x, double y, double min_s, double max_s) const
 {
   PathMatch match;
   match.distance = std::numeric_limits<double>::infinity();
@@ -164,7 +186,11 @@ MyDWAController::PathMatch MyDWAController::matchPath(double x, double y) const
     return match;
   }
 
+  const bool has_s = plan_s_.size() == poses.size();
   for (size_t i = 0; i + 1 < poses.size(); ++i) {
+    if (has_s && (plan_s_[i + 1] < min_s || plan_s_[i] > max_s)) {
+      continue;
+    }
     const double ax = poses[i].pose.position.x;
     const double ay = poses[i].pose.position.y;
     const double bx = poses[i + 1].pose.position.x;
@@ -190,16 +216,39 @@ MyDWAController::PathMatch MyDWAController::matchPath(double x, double y) const
     } else {
       match.yaw = getYaw(poses[i].pose);  // 重合点
     }
-    if (plan_s_.size() == poses.size()) {
+    if (has_s) {
       // 沿路径到终点的剩余长度，绕弯时它会一直减小，而直线距离会先变大
       const double segment = plan_s_[i + 1] - plan_s_[i];
-      match.remaining = plan_s_.back() - (plan_s_[i] + t * segment);
+      match.progress = plan_s_[i] + t * segment;
+      match.remaining = plan_s_.back() - match.progress;
     }
   }
   return match;
 }
 
-// 直接读代价；地图外面当成致命，未知格子返回 NO_INFORMATION 由调用处决定。
+std::pair<double, double> MyDWAController::pointAtArcLength(double target_s) const
+{
+  const auto & poses = local_plan_.poses;
+  if (poses.empty()) {
+    return {0.0, 0.0};
+  }
+  if (poses.size() == 1 || plan_s_.size() != poses.size() || target_s <= plan_s_.front()) {
+    return {poses.front().pose.position.x, poses.front().pose.position.y};
+  }
+  if (target_s >= plan_s_.back()) {
+    return {poses.back().pose.position.x, poses.back().pose.position.y};
+  }
+  const auto it = std::upper_bound(plan_s_.begin(), plan_s_.end(), target_s);
+  const size_t idx = static_cast<size_t>(std::distance(plan_s_.begin(), it));
+  const size_t prev = idx - 1;
+  const double seg = plan_s_[idx] - plan_s_[prev];
+  const double ratio = (seg > 1e-8) ? std::clamp((target_s - plan_s_[prev]) / seg, 0.0, 1.0) : 0.0;
+  const auto & a = poses[prev].pose.position;
+  const auto & b = poses[idx].pose.position;
+  return {a.x + (b.x - a.x) * ratio, a.y + (b.y - a.y) * ratio};
+}
+
+// 直接读代价；地图外面当成致命，未知格子返回 NO_INFORMATION 由调用处按统一规则决定。
 unsigned char MyDWAController::costAt(double wx, double wy) const
 {
   unsigned int mx = 0, my = 0;
@@ -209,50 +258,109 @@ unsigned char MyDWAController::costAt(double wx, double wy) const
   return costmap_->getCost(mx, my);
 }
 
-// 车体轮廓是否撞上：footprint_ 是 base_footprint 下的点，按 yaw 旋转后再查代价。
-// 轮廓点只看 254（真实障碍格）。253 是"离障碍小于内切半径"的膨胀带，
-// 轮廓点落进去只说明离得近，不代表压上了；用 253 判会把窄路整条封死。
-bool MyDWAController::footprintCollides(double x, double y, double yaw) const
+bool MyDWAController::isCenterBlocked(unsigned char cost, bool allow_inscribed) const
+{
+  if (cost == nav2_costmap_2d::NO_INFORMATION) {
+    return !allow_unknown_;
+  }
+  if (allow_inscribed) {
+    return cost >= nav2_costmap_2d::LETHAL_OBSTACLE;
+  }
+  return cost >= lethal_cost_;
+}
+
+bool MyDWAController::isFootprintCellBlocked(unsigned char cost) const
+{
+  if (cost == nav2_costmap_2d::NO_INFORMATION) {
+    return !allow_unknown_;
+  }
+  return cost >= nav2_costmap_2d::LETHAL_OBSTACLE;
+}
+
+double MyDWAController::normalizedCost(unsigned char cost) const
+{
+  if (cost == nav2_costmap_2d::NO_INFORMATION) {
+    return allow_unknown_ ? 0.0 : 1.0;
+  }
+  return static_cast<double>(cost) / 254.0;
+}
+
+// 统计车体轮廓落入真实障碍格 (254) 的点数。
+int MyDWAController::footprintCollisionCount(double x, double y, double yaw) const
 {
   const double c = std::cos(yaw);
   const double s = std::sin(yaw);
+  int hits = 0;
   for (const auto & point : footprint_) {
-    if (costAt(x + c * point.first - s * point.second,
-               y + s * point.first + c * point.second) >= nav2_costmap_2d::LETHAL_OBSTACLE)
-    {
+    const unsigned char cost = costAt(
+      x + c * point.first - s * point.second,
+      y + s * point.first + c * point.second);
+    if (isFootprintCellBlocked(cost)) {
+      ++hits;
+    }
+  }
+  return hits;
+}
+
+// 车体轮廓是否撞上：footprint_ 是 base_footprint 下的点，按 yaw 旋转后再查代价。
+// 轮廓点只看 254（真实障碍格），未知格按 allow_unknown_ 统一处理。
+bool MyDWAController::footprintCollides(double x, double y, double yaw) const
+{
+  return footprintCollisionCount(x, y, yaw) > 0;
+}
+
+// 返回 true = 这个点不能走。
+bool MyDWAController::inCollision(double wx, double wy) const
+{
+  return isCenterBlocked(costAt(wx, wy), /*allow_inscribed=*/false);
+}
+
+// 全程检查轨迹（从第 1 步到末端每一步）的中心点与车体轮廓。
+bool MyDWAController::trajectoryCollides(
+  const std::vector<Pose2D> & traj, bool allow_inscribed_center) const
+{
+  const bool use_footprint = check_footprint_ && footprint_.size() >= 3;
+  for (size_t k = 1; k < traj.size(); ++k) {
+    if (isCenterBlocked(costAt(traj[k].x, traj[k].y), allow_inscribed_center)) {
+      return true;
+    }
+    if (use_footprint && footprintCollides(traj[k].x, traj[k].y, traj[k].yaw)) {
       return true;
     }
   }
   return false;
 }
 
-// 返回 true = 这个点不能走。
-bool MyDWAController::inCollision(double wx, double wy) const
-{
-  const unsigned char cost = costAt(wx, wy);
-  if (cost == nav2_costmap_2d::NO_INFORMATION) {
-    return false;  // 未知区先当可走，否则没扫到的地方车会停住
-  }
-  // 253=贴身膨胀，254=致命障碍，都当撞上。只查中心这一点
-  return cost >= lethal_cost_;
-}
-
-// 差速模型向前滚。这一段里 vx、wz 保持不变。
+// 按底盘加减速限制预测。急停或掉头指令生效前，车身仍会向原方向移动。
 std::vector<Pose2D> MyDWAController::projectTrajectory(
-  const Pose2D & start, double vx, double wz) const
+  const Pose2D & start, const geometry_msgs::msg::Twist & velocity,
+  double vx, double wz, double duration) const
 {
   std::vector<Pose2D> traj;
-  // sim_granularity_ 是时间步长。步数至少 1，避免 sim_time_ 比步长还短
-  const int steps = std::max(1, static_cast<int>(std::ceil(sim_time_ / sim_granularity_)));
-  const double dt = sim_time_ / static_cast<double>(steps);
+  const double clamped_duration = std::max(duration, sim_granularity_);
+  const int steps = std::max(1, static_cast<int>(std::ceil(clamped_duration / sim_granularity_)));
+  const double dt = clamped_duration / static_cast<double>(steps);
+  const auto next_speed = [dt](double current, double target, double accel, double decel) {
+      const bool speeding_up = current * target >= 0.0 && std::abs(target) > std::abs(current);
+      const double limit = dt * (speeding_up ? std::abs(accel) : std::abs(decel));
+      return current + std::clamp(target - current, -limit, limit);
+    };
   Pose2D p = start;
+  double linear = velocity.linear.x;
+  double angular = velocity.angular.z;
   traj.reserve(static_cast<size_t>(steps) + 1);
-  traj.push_back(p);  // 起点也放进去，第 0 步就能查出已经在障碍里
+  traj.push_back(p);  // 起点也放进去
   for (int i = 0; i < steps; ++i) {
-    p.x += vx * std::cos(p.yaw) * dt;  // 沿当前航向走
-    p.y += vx * std::sin(p.yaw) * dt;
-    p.yaw += wz * dt;                   // 航向再加上角速度
+    const double next_linear = next_speed(linear, vx, acc_lim_x_, decel_lim_x_);
+    const double next_angular = next_speed(angular, wz, acc_lim_theta_, decel_lim_theta_);
+    const double distance = 0.5 * (linear + next_linear) * dt;
+    const double turn = 0.5 * (angular + next_angular) * dt;
+    p.x += distance * std::cos(p.yaw + 0.5 * turn);
+    p.y += distance * std::sin(p.yaw + 0.5 * turn);
+    p.yaw += turn;
     traj.push_back(p);
+    linear = next_linear;
+    angular = next_angular;
   }
   return traj;
 }
@@ -301,22 +409,28 @@ geometry_msgs::msg::TwistStamped MyDWAController::computeVelocityCommands(
   return cmd;
 }
 
-// 脱困模式：不做碰撞出局判断，允许小幅倒车，只看轨迹末端代价能不能降下来。
-// 正常采样全灭时也会走这里，避免直接零速死锁在拐角或桌子下面。
+// 脱困模式：允许小幅倒车，允许中心点暂时停留在膨胀带 (253) 内脱离，
+// 但全程仍严格禁止中心压入真实障碍 (254) 或穿墙。若当前位置轮廓尚未擦边，
+// 沿途轮廓也必须完全无撞；若当前位置轮廓已略微擦边（如贴近墙角），则要求沿途撞点数不增
+// 且脱困末端完全脱离障碍。若没有任何有效脱困轨迹，则抛出 PlannerException 交由 Nav2 恢复。
 geometry_msgs::msg::Twist MyDWAController::escapeTwist(
   const Pose2D & start, const geometry_msgs::msg::Twist & velocity)
 {
   geometry_msgs::msg::Twist best;
-  const double dt = 0.2;
-  const double vx_hi = std::min({max_vel_x_, speed_limit_,
-                               velocity.linear.x + acc_lim_x_ * dt});
+  // 脱困允许采样倒车和全范围转向，预测时仍会先减速再倒车。
+  const double vx_hi = std::min(max_vel_x_, speed_limit_);
   const double vx_lo = std::min(vx_hi, -escape_reverse_speed_);
-  const double wz_hi = std::min(max_vel_theta_, velocity.angular.z + acc_lim_theta_ * dt);
-  const double wz_lo = std::max(-max_vel_theta_, velocity.angular.z - acc_lim_theta_ * dt);
+  const double wz_hi = max_vel_theta_;
+  const double wz_lo = -max_vel_theta_;
   const int nvx = std::max(1, vx_samples_);
   const int nwz = std::max(1, vtheta_samples_);
   const double vx_step = (nvx > 1) ? (vx_hi - vx_lo) / static_cast<double>(nvx - 1) : 0.0;
   const double wz_step = (nwz > 1) ? (wz_hi - wz_lo) / static_cast<double>(nwz - 1) : 0.0;
+
+  const bool use_footprint = check_footprint_ && footprint_.size() >= 3;
+  const int start_fp_hits = use_footprint ? footprintCollisionCount(start.x, start.y, start.yaw) : 0;
+  // 脱困用较短的预测时域（0.45 s），防止窄走廊倒车时过早碰到后墙
+  const double escape_duration = std::min(sim_time_, 0.45);
 
   double best_score = -std::numeric_limits<double>::infinity();
   bool found = false;
@@ -324,10 +438,43 @@ geometry_msgs::msg::Twist MyDWAController::escapeTwist(
     const double vx = vx_lo + vx_step * static_cast<double>(i);
     for (int j = 0; j < nwz; ++j) {
       const double wz = wz_lo + wz_step * static_cast<double>(j);
-      const auto traj = projectTrajectory(start, vx, wz);
+      // 脱困必须有实际脱出动作，不能选近零速度原地僵死
+      if (std::abs(vx) < 0.03 && std::abs(wz) < 0.15) {
+        continue;
+      }
+      const auto traj = projectTrajectory(start, velocity, vx, wz, escape_duration);
+      bool hit = false;
+      double max_norm_cost = 0.0;
+      for (size_t k = 1; k < traj.size(); ++k) {
+        const unsigned char center_cost = costAt(traj[k].x, traj[k].y);
+        if (isCenterBlocked(center_cost, /*allow_inscribed=*/true)) {
+          hit = true;
+          break;
+        }
+        max_norm_cost = std::max(max_norm_cost, normalizedCost(center_cost));
+        if (use_footprint) {
+          const int fp_hits = footprintCollisionCount(traj[k].x, traj[k].y, traj[k].yaw);
+          if (start_fp_hits == 0) {
+            if (fp_hits > 0) {
+              hit = true;
+              break;
+            }
+          } else {
+            // 起点已擦边时：不允许撞点数增加，且轨迹末端必须完全脱离障碍
+            if (fp_hits > start_fp_hits || (k + 1 == traj.size() && fp_hits > 0)) {
+              hit = true;
+              break;
+            }
+          }
+        }
+      }
+      if (hit) {
+        continue;
+      }
       const auto & end = traj.back();
-      // 主要看末端代价能不能降；代价一样时偏向倒车，贴着障碍更容易脱开
-      const double score = -static_cast<double>(costAt(end.x, end.y)) - 0.01 * vx;
+      const double end_norm_cost = normalizedCost(costAt(end.x, end.y));
+      // 优先选择末端代价低、沿途远离障碍的安全轨迹；代价接近时偏向倒车脱开
+      const double score = -end_norm_cost - 0.5 * max_norm_cost - 0.05 * vx;
       if (!found || score > best_score) {
         best_score = score;
         found = true;
@@ -336,32 +483,37 @@ geometry_msgs::msg::Twist MyDWAController::escapeTwist(
       }
     }
   }
-  return best;  // 一条都没有就零速，交给行为树的恢复行为
+  if (!found) {
+    throw nav2_core::PlannerException("DWA found no collision-free escape trajectory");
+  }
+  return best;
 }
 
 geometry_msgs::msg::Twist MyDWAController::computeBestTwist(
   const geometry_msgs::msg::PoseStamped & pose,
   const geometry_msgs::msg::Twist & velocity)
 {
-  geometry_msgs::msg::Twist best;  // 默认全 0。一条都选不出来就停车
+  geometry_msgs::msg::Twist best;  // 默认全 0
+  if (!costmap_) {
+    throw nav2_core::PlannerException("DWA local costmap is null");
+  }
+  std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> costmap_lock(*(costmap_->getMutex()));
 
   Pose2D start;
   start.x = pose.pose.position.x;
   start.y = pose.pose.position.y;
   start.yaw = getYaw(pose.pose);
 
-  // 车心已经在致命格：所有轨迹的第 0 步（当前位置）都会被判撞，正常采样必然全灭。
+  // 车心已经在膨胀带或致命格：先尝试带轮廓碰撞检查的安全脱困
   const unsigned char start_cost = costAt(start.x, start.y);
-  if (start_cost >= lethal_cost_) {
+  if (isCenterBlocked(start_cost, /*allow_inscribed=*/false)) {
     RCLCPP_WARN_THROTTLE(
       logger_, *clock_, 2000,
-      "Robot center is in lethal cost (%u), escaping", start_cost);
+      "Robot center is in blocked cost (%u), escaping", start_cost);
     return escapeTwist(start, velocity);
   }
 
-  // 位置已经进到点容差：只原地转到目标朝向，不再平移。
-  // 收尾不参与打分。靠权重去权衡的话，车会在容差边界上慢慢逼近却永远差一点，
-  // 表现出来就是在终点附近来回蹭或者转不停。
+  // 位置已经进到点容差：只原地转到目标朝向，不再平移，但仍须检查非对称车体扫过区域。
   const auto & goal_pose = local_plan_.poses.back().pose;
   const double goal_distance =
     std::hypot(goal_pose.position.x - start.x, goal_pose.position.y - start.y);
@@ -370,9 +522,20 @@ geometry_msgs::msg::Twist MyDWAController::computeBestTwist(
     if (std::abs(yaw_error) <= goal_yaw_tolerance_) {
       return best;  // 位置和朝向都够了，交给 goal_checker 收尾
     }
-    const double wz_hi = std::min(max_vel_theta_, velocity.angular.z + acc_lim_theta_ * 0.2);
-    const double wz_lo = std::max(-max_vel_theta_, velocity.angular.z - acc_lim_theta_ * 0.2);
-    best.angular.z = std::clamp(2.0 * yaw_error, wz_lo, wz_hi);  // 仍在动态窗口内加速
+    const double decel_theta = std::abs(decel_lim_theta_);
+    const double wz_hi = std::min(max_vel_theta_, velocity.angular.z + acc_lim_theta_ * window_dt_);
+    const double wz_lo = std::max(-max_vel_theta_, velocity.angular.z - decel_theta * window_dt_);
+    const double candidate_wz = std::clamp(2.0 * yaw_error, wz_lo, wz_hi);
+    const double rot_duration = std::min(
+      sim_time_, std::abs(yaw_error) / std::max(std::abs(candidate_wz), 1e-3));
+    const auto rot_traj = projectTrajectory(start, velocity, 0.0, candidate_wz, rot_duration);
+    if (trajectoryCollides(rot_traj, /*allow_inscribed_center=*/true)) {
+      RCLCPP_WARN_THROTTLE(
+        logger_, *clock_, 2000,
+        "In-place goal rotation collides with footprint, attempting safe escape");
+      return escapeTwist(start, velocity);
+    }
+    best.angular.z = candidate_wz;
     RCLCPP_INFO_THROTTLE(
       logger_, *clock_, 1000, "At goal, turning %.2f rad in place", yaw_error);
     return best;
@@ -386,19 +549,24 @@ geometry_msgs::msg::Twist MyDWAController::computeBestTwist(
     const auto & b = local_plan_.poses[idx].pose.position;
     plan_s_[idx] = plan_s_[idx - 1] + std::hypot(b.x - a.x, b.y - a.y);
   }
+  const auto robot_match = matchPath(start.x, start.y);
+  const double match_min_s = std::max(0.0, robot_match.progress - 0.5);
+  const double match_max_s = robot_match.progress + std::max(max_vel_x_, 0.5) * sim_time_ + 1.5;
 
-  // 动态窗口：当前速度 ± 加速度*dt，再卡在最大速度里
-  const double dt = 0.2;  // 只用来收窗口，不是控制周期
+  // 动态窗口：当前速度 ± 加/减速度 * window_dt_，再卡在速度边界里
+  const double dt = window_dt_;
+  const double decel_x = std::abs(decel_lim_x_);
+  const double decel_theta = std::abs(decel_lim_theta_);
   const double vx_hi = std::min({max_vel_x_, speed_limit_,
                                velocity.linear.x + acc_lim_x_ * dt});  // 线速度上边界
   const double vx_lo = std::max(min_vel_x_,
-                                velocity.linear.x - acc_lim_x_ * dt);  // 线速度下边界
+                                velocity.linear.x - decel_x * dt);     // 线速度下边界
   const double wz_hi = std::min(max_vel_theta_,
                                 velocity.angular.z + acc_lim_theta_ * dt);  // 角速度上边界
   const double wz_lo = std::max(-max_vel_theta_,
-                                velocity.angular.z - acc_lim_theta_ * dt);  // 角速度下边界
+                                velocity.angular.z - decel_theta * dt);     // 角速度下边界
   if (vx_lo > vx_hi || wz_lo > wz_hi) {
-    return best;  // 窗口是空的
+    return escapeTwist(start, velocity);
   }
 
   const auto & goal = local_plan_.poses.back().pose.position;
@@ -419,35 +587,41 @@ geometry_msgs::msg::Twist MyDWAController::computeBestTwist(
     for (int j = 0; j < nwz; ++j) {
       const double wz = wz_lo + wz_step * static_cast<double>(j);
 
-      const auto traj = projectTrajectory(start, vx, wz);
-      bool hit = false;
-      // 从第 1 个点开始查：第 0 点就是当前位置，把它算进去的话，
-      // 车一旦贴到膨胀边缘，所有候选都会在第 0 步出局，车就再也动不了。
-      // 中心点每步都查，车体轮廓隔一步查一次（轨迹点间隔 2.5 cm，够密了）。
-      for (size_t k = 1; k < traj.size(); ++k) {
-        bool blocked = inCollision(traj[k].x, traj[k].y);
-        if (!blocked && check_footprint_ && footprint_.size() >= 3 && k % 2 == 0) {
-          blocked = footprintCollides(traj[k].x, traj[k].y, traj[k].yaw);
-        }
-        if (blocked) {
-          hit = true;  // 任意一个点撞上，整条丢掉
-          break;
-        }
-      }
-      if (hit) {
+      const auto traj = projectTrajectory(start, velocity, vx, wz, sim_time_);
+      if (trajectoryCollides(traj, /*allow_inscribed_center=*/false)) {
         continue;
       }
       ++valid_count;
 
-      // 只对轨迹末端打分：离路径多远、沿路径还剩多长、朝向差多少、以及速度大小
+      double max_norm_cost = 0.0;
+      for (size_t k = 1; k < traj.size(); ++k) {
+        max_norm_cost = std::max(max_norm_cost, normalizedCost(costAt(traj[k].x, traj[k].y)));
+      }
+
+      // 在前向弧长窗口内匹配轨迹末端：离路径、剩余弧长、前瞻朝向误差、速度及障碍物余量
       const auto & end = traj.back();
-      const auto match = matchPath(end.x, end.y);
-      const double heading_error = std::abs(normAngle(end.yaw - match.yaw));
+      auto match = matchPath(end.x, end.y, match_min_s, match_max_s);
+      if (!std::isfinite(match.distance)) {
+        match = matchPath(end.x, end.y);
+      }
+      double target_yaw = match.yaw;
+      if (heading_lookahead_ > 0.0 && match.remaining > goal_tolerance_ && !plan_s_.empty()) {
+        // 沿路径前瞻 heading_lookahead_ 米取朝向：在 90° 拐角前就提前对准新通道，避免原地停死。
+        const double lookahead_s = std::min(plan_s_.back(), match.progress + heading_lookahead_);
+        const auto lookahead_pt = pointAtArcLength(lookahead_s);
+        const double ldx = lookahead_pt.first - end.x;
+        const double ldy = lookahead_pt.second - end.y;
+        if (std::hypot(ldx, ldy) > 0.05) {
+          target_yaw = std::atan2(ldy, ldx);
+        }
+      }
+      const double heading_error = std::abs(normAngle(end.yaw - target_yaw));
       const double score =
         -path_weight_ * match.distance -
         goal_weight_ * match.remaining -
         heading_weight_ * heading_error * heading_error +
-        velocity_weight_ * vx;
+        velocity_weight_ * vx -
+        obstacle_weight_ * max_norm_cost;
 
       if (!found || score > best_score) {
         best_score = score;
@@ -461,9 +635,14 @@ geometry_msgs::msg::Twist MyDWAController::computeBestTwist(
     }
   }
 
-  if (!found) {
+  // 车还在走时，允许先刹停。车和指令都接近零速时才尝试脱困。
+  const bool trapped_at_zero = found &&
+    std::abs(best.linear.x) < 0.01 && std::abs(best.angular.z) < 0.05 &&
+    std::abs(velocity.linear.x) < 0.01 && std::abs(velocity.angular.z) < 0.05;
+  if (!found || trapped_at_zero) {
     RCLCPP_WARN_THROTTLE(logger_, *clock_, 2000,
-      "DWA found no valid trajectory, dropping collision checks to escape");
+      "DWA %s, attempting collision-checked escape",
+      found ? "trapped at zero velocity" : "found no valid trajectory");
     return escapeTwist(start, velocity);
   }
   RCLCPP_INFO_THROTTLE(

@@ -4,6 +4,7 @@
 #ifndef MY_NAV2_SMOOTHER__QP_SMOOTHER_HPP_
 #define MY_NAV2_SMOOTHER__QP_SMOOTHER_HPP_
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -47,13 +48,15 @@ public:
     nav_msgs::msg::Path & path,
     const rclcpp::Duration & max_time) override;
 
-private:
+protected:
   // 一维 QP。ref 含固定的首尾，成功时 out 与 ref 等长。
   bool solveAxis(const std::vector<double> & ref, std::vector<double> & out) const;
-  // 高斯消元解 H y = rhs。失败返回 false。
-  bool solveLinear(
-    std::vector<std::vector<double>> h,
-    std::vector<double> rhs,
+  // 带状 Cholesky 解对称正定五对角系统 H y = rhs（O(k)）。失败返回 false。
+  bool solvePentadiagonal(
+    const std::vector<double> & diag0,
+    const std::vector<double> & diag1,
+    const std::vector<double> & diag2,
+    const std::vector<double> & rhs,
     std::vector<double> & y) const;
 
   // 线段是否扫到墙：越界、代价 >= lethal_cost_ 都算挡住。未知格子暂当可走。
@@ -68,7 +71,8 @@ private:
   std::vector<Point2D> blend(
     const nav2_costmap_2d::Costmap2D * costmap,
     const std::vector<Point2D> & smoothed,
-    const std::vector<Point2D> & reference) const;
+    const std::vector<Point2D> & reference,
+    const std::function<bool()> & expired) const;
   // 按 sample_distance_ 沿折线重采样。最后一个点保持终点。
   std::vector<Point2D> resample(const std::vector<Point2D> & points) const;
   // 控制点少于 4 个时退回折线。否则画夹紧的三次 B 样条，再按间距取样。

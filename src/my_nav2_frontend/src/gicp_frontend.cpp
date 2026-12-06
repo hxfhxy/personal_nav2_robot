@@ -87,6 +87,15 @@ public:
     declare_parameter("submap_voxel_leaf", 0.2);
     declare_parameter("publish_mapping_keyframes", false);
     declare_parameter("mapping_keyframe_voxel_leaf", 0.1);
+    declare_parameter("max_jump_linear_speed", 1.5);
+    declare_parameter("max_jump_angular_speed", 2.5);
+    declare_parameter("max_jump_linear_margin", 0.10);
+    declare_parameter("max_jump_angular_margin", 0.15);
+    declare_parameter("max_jump_translation", 0.60);
+    declare_parameter("max_jump_rotation", 0.60);
+    declare_parameter("max_jump_dt", 0.5);
+    declare_parameter("planar_motion_constraint", true);
+    declare_parameter("mapping_keyframe_qos_depth", 100);
 
     voxel_leaf_ = get_parameter("voxel_leaf").as_double();
     max_correspondence_distance_ = get_parameter("max_correspondence_distance").as_double();
@@ -112,12 +121,33 @@ public:
     }
     alignment_mode_ = get_parameter("alignment_mode").as_string();
     mapping_leaf_ = get_parameter("mapping_keyframe_voxel_leaf").as_double();
+    max_jump_linear_speed_ = get_parameter("max_jump_linear_speed").as_double();
+    max_jump_angular_speed_ = get_parameter("max_jump_angular_speed").as_double();
+    max_jump_linear_margin_ = get_parameter("max_jump_linear_margin").as_double();
+    max_jump_angular_margin_ = get_parameter("max_jump_angular_margin").as_double();
+    max_jump_translation_ = get_parameter("max_jump_translation").as_double();
+    max_jump_rotation_ = get_parameter("max_jump_rotation").as_double();
+    max_jump_dt_ = get_parameter("max_jump_dt").as_double();
+    planar_motion_constraint_ = get_parameter("planar_motion_constraint").as_bool();
+    const auto mapping_qos_depth = get_parameter("mapping_keyframe_qos_depth").as_int();
+    if (!std::isfinite(max_jump_linear_speed_) || max_jump_linear_speed_ <= 0.0 ||
+      !std::isfinite(max_jump_angular_speed_) || max_jump_angular_speed_ <= 0.0 ||
+      !std::isfinite(max_jump_linear_margin_) || max_jump_linear_margin_ < 0.0 ||
+      !std::isfinite(max_jump_angular_margin_) || max_jump_angular_margin_ < 0.0 ||
+      !std::isfinite(max_jump_translation_) || max_jump_translation_ <= 0.0 ||
+      !std::isfinite(max_jump_rotation_) || max_jump_rotation_ <= 0.0 ||
+      !std::isfinite(max_jump_dt_) || max_jump_dt_ <= 0.0 ||
+      mapping_qos_depth < 1)
+    {
+      throw std::invalid_argument("GICP jump gate parameters and QoS depth must be positive");
+    }
     if (get_parameter("publish_mapping_keyframes").as_bool()) {
       if (alignment_mode_ != "scan_to_submap" || !std::isfinite(mapping_leaf_) || mapping_leaf_ <= 0) {
         throw std::invalid_argument("Mapping requires scan_to_submap and a positive mapping leaf size");
       }
       mapping_pub_ = create_publisher<my_nav2_interfaces::msg::MappingKeyframe>(
-        "/frontend/mapping_keyframe", rclcpp::QoS(10).transient_local());
+        "/frontend/mapping_keyframe",
+        rclcpp::QoS(static_cast<size_t>(mapping_qos_depth)).transient_local());
     }
     if (alignment_mode_ != "scan_to_scan" && alignment_mode_ != "scan_to_submap") {
       throw std::invalid_argument("alignment_mode must be scan_to_scan or scan_to_submap");
@@ -292,13 +322,45 @@ private:
       return;
     }
 
+    if (!candidate.matrix().allFinite() || !delta.matrix().allFinite()) {
+      RCLCPP_WARN(get_logger(), "Reject non-finite GICP transform");
+      return;
+    }
+
+    if (planar_motion_constraint_) {
+      // 平地仿真场景中，竖墙为主的走廊对 z / roll / pitch 约束偏弱。
+      // 先拦截极端 3D 发散，再在底盘系投影到 SE(2) 后做时间步长跳变门控，
+      // 避免竖墙无约束的 Z 方向微小滑动误拒正常 XY 帧，同时消除高度与倾角漂移。
+      const double raw_step = delta.translation().norm();
+      const double raw_turn = Eigen::AngleAxisd(delta.rotation()).angle();
+      if (raw_step > 1.0 || std::abs(raw_turn) > 1.0) {
+        RCLCPP_WARN(
+          get_logger(), "Reject raw 3D GICP divergence %.3f m, %.3f rad over dt=%.3f s",
+          raw_step, raw_turn, dt);
+        return;
+      }
+      Eigen::Isometry3d base_pose = base_to_lidar_ * candidate * base_to_lidar_.inverse();
+      const double yaw = std::atan2(base_pose.linear()(1, 0), base_pose.linear()(0, 0));
+      base_pose.translation().z() = 0.0;
+      base_pose.linear() = Eigen::AngleAxisd(yaw, Eigen::Vector3d::UnitZ()).toRotationMatrix();
+      candidate = base_to_lidar_.inverse() * base_pose * base_to_lidar_;
+      delta = accumulated_.inverse() * candidate;
+    }
+
+    const double effective_dt = std::min(std::max(dt, 0.0), max_jump_dt_);
+    const double max_step = std::min(
+      max_jump_translation_, max_jump_linear_speed_ * effective_dt + max_jump_linear_margin_);
+    const double max_turn = std::min(
+      max_jump_rotation_, max_jump_angular_speed_ * effective_dt + max_jump_angular_margin_);
     const double step = delta.translation().norm();
     const double turn = Eigen::AngleAxisd(delta.rotation()).angle();
     if (!candidate.matrix().allFinite() || !delta.matrix().allFinite() ||
-      step > 1.0 || std::abs(turn) > 1.0)
+      step > max_step || std::abs(turn) > max_turn)
     {
       RCLCPP_WARN(
-        get_logger(), "Reject GICP step %.2f m, %.2f rad", step, turn);
+        get_logger(),
+        "Reject GICP step %.3f m (limit %.3f m), %.3f rad (limit %.3f rad) over dt=%.3f s",
+        step, max_step, turn, max_turn, dt);
       return;
     }
 
@@ -359,7 +421,17 @@ private:
       RCLCPP_WARN(get_logger(), "GICP did not converge");
       return false;
     }
-    estimate.matrix() = registration.getFinalTransformation().cast<double>();
+    const Eigen::Matrix4d matrix = registration.getFinalTransformation().cast<double>();
+    if (!matrix.allFinite()) {
+      return false;
+    }
+    const Eigen::Quaterniond rotation(matrix.block<3, 3>(0, 0));
+    if (!rotation.coeffs().allFinite() || rotation.norm() < 1e-6) {
+      return false;
+    }
+    estimate = Eigen::Isometry3d::Identity();
+    estimate.linear() = rotation.normalized().toRotationMatrix();
+    estimate.translation() = matrix.block<3, 1>(0, 3);
     return true;
   }
 
@@ -483,6 +555,14 @@ private:
   Eigen::Vector3d self_max_;
   double min_registration_height_{0.05};
   double mapping_leaf_{0.1};
+  double max_jump_linear_speed_{1.5};
+  double max_jump_angular_speed_{2.5};
+  double max_jump_linear_margin_{0.10};
+  double max_jump_angular_margin_{0.15};
+  double max_jump_translation_{0.60};
+  double max_jump_rotation_{0.60};
+  double max_jump_dt_{0.5};
+  bool planar_motion_constraint_{true};
   std::string alignment_mode_;
   std::unique_ptr<my_nav2_frontend::KeyframeSubmap> submap_;
   small_gicp::RegistrationPCL<pcl::PointXYZ, pcl::PointXYZ> submap_registration_;

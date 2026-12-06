@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import re
 
 import yaml
 from ament_index_python.packages import get_package_share_directory
@@ -11,12 +12,23 @@ from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
 
+_JSONC_TOKEN = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*[\s\S]*?\*/')
+
+
+def _strip_json_comments(text):
+    def replace(match):
+        token = match.group(0)
+        return token if token.startswith('"') else '\n' * token.count('\n')
+
+    return _JSONC_TOKEN.sub(replace, text)
+
+
 def _view_setup(context):
     share = Path(get_package_share_directory('my_nav2_mapping'))
     config = Path(
         context.environment.get('MY_NAV2_LAUNCH_CONFIG') or share / 'config/launch.json').resolve()
     try:
-        settings = json.loads(config.read_text(encoding='utf-8-sig'))
+        settings = json.loads(_strip_json_comments(config.read_text(encoding='utf-8-sig')))
     except (OSError, ValueError) as error:
         raise RuntimeError(f'Cannot read {config}: {error}') from error
     if not isinstance(settings, dict):

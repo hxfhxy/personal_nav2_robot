@@ -23,7 +23,7 @@ sudo apt install ros-humble-navigation2 ros-humble-nav2-bringup \
 
 GICP 的 small_gicp v1.0.0 在第一次编译时由 CMake FetchContent 下载。前端默认采用 Release 优化构建，让配准跟上 10 Hz 雷达。改 C++ 后重新编译。使用 `--symlink-install` 时，编辑已有的 YAML、launch、URDF 或 RViz 配置后重新启动即可生效。
 
-日常只需编辑根目录的 [config/launch.json](config/launch.json)，再运行 `./run.sh`。脚本加载 ROS 2 Humble 和已编译的工作区，每次启动都读取根目录配置。常用组合如下。
+日常只需编辑根目录的 [config/launch.json](config/launch.json)，再运行 `./run.sh`。脚本加载 ROS 2 Humble 和已编译的工作区，每次启动都读取根目录配置；每项可填的值和生效条件已用 `//` 注释直接写在 `config/launch.json` 中。常用组合如下。
 
 - `"mode": "navigation"`、`"slam": false`、`"mapping_3d": false` 使用预制二维地图导航，这是默认组合。
 - `"mode": "navigation"`、`"slam": false`、`"mapping_3d": true` 使用二维地图导航，同时建三维点云地图。

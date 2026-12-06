@@ -151,6 +151,17 @@ class GicpOdometryTest(unittest.TestCase):
                     self.assertEqual(stamp_ns(received[-1]), stamp - interval_ns)
                     self.assertEqual(len(paths), path_count)
                     self.assertEqual(len(mapping_frames), mapping_count)
+                if submap_mode and i == 5:
+                    # A 0.50 m jump in 0.05 s (previously below the 1.0 m fixed threshold) must be rejected.
+                    spin_for(0.1)
+                    jump_stamp = stamp - interval_ns // 2
+                    jump_pose = expected_by_stamp[stamp - interval_ns].copy()
+                    jump_pose[0, 3] += 0.50
+                    mapping_count = len(mapping_frames)
+                    publisher.publish(cloud(jump_stamp, jump_pose, step=i))
+                    spin_for(0.3)
+                    self.assertEqual(stamp_ns(received[-1]), stamp - interval_ns)
+                    self.assertEqual(len(mapping_frames), mapping_count)
                 # Return through the same area, exercising absolute submap poses and eviction.
                 if submap_mode:
                     u = 2 * i if i <= 3 else i + 3 if i <= 10 else 23 - i
