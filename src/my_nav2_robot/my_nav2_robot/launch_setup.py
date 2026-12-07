@@ -253,12 +253,22 @@ def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
     actions = [
         AppendEnvironmentVariable('GAZEBO_MODEL_PATH', '/usr/share/gazebo-11/models'),
         AppendEnvironmentVariable('GAZEBO_RESOURCE_PATH', '/usr/share/gazebo-11'),
+    ]
+    # 自动识别外部仿真世界（如 AWS RoboMaker）附带的 models/ 与相对 file://models/... 资源目录。
+    world_path = Path(world).resolve()
+    seen_model_dirs = set()
+    for candidate_root in (world_path.parent, *world_path.parents[:3]):
+        models_dir = candidate_root / 'models'
+        if models_dir.is_dir() and models_dir not in seen_model_dirs:
+            seen_model_dirs.add(models_dir)
+            actions.append(AppendEnvironmentVariable('GAZEBO_MODEL_PATH', str(models_dir)))
+            actions.append(AppendEnvironmentVariable('GAZEBO_RESOURCE_PATH', str(candidate_root)))
+    actions.append(
         IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(gazebo / 'launch/gzserver.launch.py')),
             launch_arguments={
                 'world': world, 'pause': 'false', 'verbose': 'true', 'server_required': 'true',
-            }.items()),
-    ]
+            }.items()))
     description = _robot_description(share, settings['lidar_type'])
     actions.append(Node(
         package='robot_state_publisher', executable='robot_state_publisher', output='screen',
