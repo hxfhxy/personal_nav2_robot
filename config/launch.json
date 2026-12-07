@@ -13,7 +13,7 @@
   "mode": "navigation",
 
   // navigation 模式下是否使用 slam_toolbox 在线建二维图（false = 使用 map 指定的已有二维地图）
-  "slam": false,
+  "slam": true,
 
   // navigation / simulation 模式下是否同时构建三维点云地图（可与 slam 同时开启；
   // 开启三维建图要求对应模式的里程计为 "gicp" 且 frontend_mode 为 "scan_to_submap"）

@@ -111,6 +111,184 @@ namespace my_nav2_planner
     return found;
   }
 
+  std::vector<std::pair<unsigned int, unsigned int>> MyAStarPlanner::searchAstarToFrontier(
+    unsigned int start_x, unsigned int start_y,
+    double goal_wx, double goal_wy,
+    bool allow_map_border) const
+  {
+    const int nx = static_cast<int>(costmap_->getSizeInCellsX());
+    const int ny = static_cast<int>(costmap_->getSizeInCellsY());
+    const int ns = nx * ny;
+    if (ns <= 0) {
+      return {};
+    }
+    auto idx = [nx](int x, int y) { return y * nx + x; };
+    auto valid = [nx, ny](int x, int y) { return x >= 0 && y >= 0 && x < nx && y < ny; };
+
+    const int start = idx(static_cast<int>(start_x), static_cast<int>(start_y));
+    const double res = std::max(costmap_->getResolution(), 1e-3);
+    double start_wx = 0.0, start_wy = 0.0;
+    costmap_->mapToWorld(start_x, start_y, start_wx, start_wy);
+
+    std::vector<double> g(ns, std::numeric_limits<double>::infinity());
+    std::vector<int> parent(ns, -1);
+    std::vector<char> closed(ns, 0);
+
+    const bool start_blocked = isBlocked(start_x, start_y);
+    auto is_start_escape_cell = [&](int cx, int cy, int x, int y) {
+      if (!start_blocked) {
+        return false;
+      }
+      if (std::max(std::abs(x - static_cast<int>(start_x)),
+                   std::abs(y - static_cast<int>(start_y))) > 2)
+      {
+        return false;
+      }
+      const unsigned char next_cost = costmap_->getCost(
+        static_cast<unsigned int>(x), static_cast<unsigned int>(y));
+      if (next_cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
+        (next_cost == nav2_costmap_2d::NO_INFORMATION && !allow_unknown_))
+      {
+        return false;
+      }
+      return isBlocked(static_cast<unsigned int>(cx), static_cast<unsigned int>(cy));
+    };
+
+    const int dx4[4] = {1, -1, 0, 0};
+    const int dy4[4] = {0, 0, 1, -1};
+    auto is_frontier_cell = [&](int x, int y) {
+      const unsigned char c = costmap_->getCost(
+        static_cast<unsigned int>(x), static_cast<unsigned int>(y));
+      if (c == nav2_costmap_2d::NO_INFORMATION) {
+        return true;
+      }
+      if (allow_map_border && (x == 0 || y == 0 || x == nx - 1 || y == ny - 1)) {
+        return true;
+      }
+      for (int k = 0; k < 4; ++k) {
+        const int tx = x + dx4[k];
+        const int ty = y + dy4[k];
+        if (valid(tx, ty) &&
+          costmap_->getCost(static_cast<unsigned int>(tx), static_cast<unsigned int>(ty)) ==
+            nav2_costmap_2d::NO_INFORMATION)
+        {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const int dx[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+    const int dy[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+    const double step[8] = {
+      1.0, 1.0, 1.0, 1.0,
+      std::sqrt(2.0), std::sqrt(2.0), std::sqrt(2.0), std::sqrt(2.0)
+    };
+
+    std::priority_queue<std::pair<double, int>,
+                        std::vector<std::pair<double, int>>,
+                        std::greater<std::pair<double, int>>> open;
+    g[start] = 0.0;
+    open.push({0.0, start});
+
+    int best_frontier = -1;
+    double best_frontier_score = std::numeric_limits<double>::infinity();
+    int best_any = -1;
+    double best_any_dist = std::numeric_limits<double>::infinity();
+    int expanded = 0;
+    constexpr int kMaxExpansions = 250000;
+
+    while (!open.empty() && expanded < kMaxExpansions) {
+      const int cur = open.top().second;
+      open.pop();
+      if (closed[cur]) {
+        continue;
+      }
+      closed[cur] = 1;
+      ++expanded;
+
+      const int cx = cur % nx;
+      const int cy = cur / nx;
+      double wx = 0.0, wy = 0.0;
+      costmap_->mapToWorld(static_cast<unsigned int>(cx), static_cast<unsigned int>(cy), wx, wy);
+      const double dist_to_goal = std::hypot(wx - goal_wx, wy - goal_wy);
+      const double dist_from_start = std::hypot(wx - start_wx, wy - start_wy);
+
+      if (cur != start && is_frontier_cell(cx, cy)) {
+        // 以到真实目标的距离为主，附带轻微路程权重避免在对称岔口来回跳变
+        const double score = dist_to_goal + 0.15 * g[cur] * res;
+        if (score < best_frontier_score) {
+          best_frontier_score = score;
+          best_frontier = cur;
+        }
+      }
+      if (allow_map_border && dist_from_start >= 0.30 && dist_to_goal < best_any_dist) {
+        best_any_dist = dist_to_goal;
+        best_any = cur;
+      }
+
+      for (int k = 0; k < 8; ++k) {
+        const int x = cx + dx[k];
+        const int y = cy + dy[k];
+        if (!valid(x, y)) {
+          continue;
+        }
+        const bool next_blocked = isBlocked(
+          static_cast<unsigned int>(x), static_cast<unsigned int>(y));
+        if (next_blocked && !is_start_escape_cell(cx, cy, x, y)) {
+          continue;
+        }
+        if (dx[k] && dy[k]) {
+          const bool side1_blocked = isBlocked(
+            static_cast<unsigned int>(cx + dx[k]), static_cast<unsigned int>(cy));
+          const bool side2_blocked = isBlocked(
+            static_cast<unsigned int>(cx), static_cast<unsigned int>(cy + dy[k]));
+          if (cur != start && (side1_blocked || side2_blocked)) {
+            continue;
+          }
+          if (cur == start &&
+            (costmap_->getCost(static_cast<unsigned int>(cx + dx[k]), static_cast<unsigned int>(cy)) ==
+              nav2_costmap_2d::LETHAL_OBSTACLE ||
+             costmap_->getCost(static_cast<unsigned int>(cx), static_cast<unsigned int>(cy + dy[k])) ==
+              nav2_costmap_2d::LETHAL_OBSTACLE))
+          {
+            continue;
+          }
+        }
+        const int nxt = idx(x, y);
+        if (closed[nxt]) {
+          continue;
+        }
+        const unsigned char cell_cost = costmap_->getCost(
+          static_cast<unsigned int>(x), static_cast<unsigned int>(y));
+        const double cost_penalty = (cell_cost == nav2_costmap_2d::NO_INFORMATION)
+          ? 0.25
+          : static_cast<double>(cell_cost) / static_cast<double>(lethal_cost_);
+        const double tent = g[cur] + step[k] + cost_penalty;
+        if (tent >= g[nxt]) {
+          continue;
+        }
+        g[nxt] = tent;
+        parent[nxt] = cur;
+        open.push({tent, nxt});
+      }
+    }
+
+    const int chosen = (best_frontier >= 0) ? best_frontier : best_any;
+    if (chosen < 0 || chosen == start) {
+      return {};
+    }
+
+    std::vector<std::pair<unsigned int, unsigned int>> cells;
+    for (int cur = chosen; cur != -1; cur = parent[cur]) {
+      cells.emplace_back(
+        static_cast<unsigned int>(cur % nx),
+        static_cast<unsigned int>(cur / nx));
+    }
+    std::reverse(cells.begin(), cells.end());
+    return cells;
+  }
+
   nav_msgs::msg::Path MyAStarPlanner::createPlan(
     const geometry_msgs::msg::PoseStamped & start,
     const geometry_msgs::msg::PoseStamped & goal){
@@ -145,14 +323,8 @@ namespace my_nav2_planner
       }
       // 世界坐标 格子索引。worldToMap 第三个参数必须是 unsigned int&
       unsigned int smx = 0, smy = 0, gmx = 0, gmy = 0;
-      if(!costmap_->worldToMap(sx,sy,smx,smy) || !costmap_->worldToMap(gx,gy,gmx,gmy)){
-        RCLCPP_ERROR(logger_, "Start or goal is out of the costmap bounds");
-        return path;
-      }
-      unsigned int target_gmx = gmx;
-      unsigned int target_gmy = gmy;
-      if (!findNearestFreeGoal(gmx, gmy, target_gmx, target_gmy)) {
-        RCLCPP_WARN(logger_, "Goal is blocked and no free cell within tolerance %.2f m", tolerance_);
+      if (!costmap_->worldToMap(sx, sy, smx, smy)) {
+        RCLCPP_ERROR(logger_, "Start is out of the costmap bounds");
         return path;
       }
       // 不修改共享代价地图：若起点因定位抖动/贴墙落入受阻格（253/254），在容差内找最近可行格起搜
@@ -163,13 +335,44 @@ namespace my_nav2_planner
         RCLCPP_WARN(logger_, "Start is blocked and no free cell within tolerance %.2f m", tolerance_);
         return path;
       }
-      const auto cells = searchAstar(search_smx, search_smy, target_gmx, target_gmy);
+
+      std::vector<std::pair<unsigned int, unsigned int>> cells;
+      bool used_frontier = false;
+      const bool goal_in_map = costmap_->worldToMap(gx, gy, gmx, gmy);
+      if (!goal_in_map) {
+        if (!allow_unknown_) {
+          RCLCPP_ERROR(logger_, "Goal is out of the costmap bounds");
+          return path;
+        }
+        RCLCPP_INFO_THROTTLE(
+          logger_, *clock_, 2000,
+          "Goal (%.2f, %.2f) is outside current map; planning toward best reachable frontier",
+          gx, gy);
+        cells = searchAstarToFrontier(search_smx, search_smy, gx, gy, /*allow_map_border=*/true);
+        used_frontier = !cells.empty();
+      } else {
+        unsigned int target_gmx = gmx;
+        unsigned int target_gmy = gmy;
+        if (!findNearestFreeGoal(gmx, gmy, target_gmx, target_gmy)) {
+          RCLCPP_WARN(logger_, "Goal is blocked and no free cell within tolerance %.2f m", tolerance_);
+          return path;
+        }
+        cells = searchAstar(search_smx, search_smy, target_gmx, target_gmy);
+        // 在线 SLAM 地图尚未闭环时，图内未知目标可能暂时被当前包围盒截断，回退到前沿引导
+        if (cells.empty() && allow_unknown_ &&
+          costmap_->getCost(target_gmx, target_gmy) == nav2_costmap_2d::NO_INFORMATION)
+        {
+          cells = searchAstarToFrontier(search_smx, search_smy, gx, gy, /*allow_map_border=*/false);
+          used_frontier = !cells.empty();
+        }
+      }
+
       if (cells.empty()) {
         RCLCPP_WARN(logger_, "A* failed to find a path");
         return path;
       }
       // 格子序列 Path：每个格子取中心点世界坐标
-      path.poses.reserve(cells.size() + (start_was_blocked ? 1 : 0));
+      path.poses.reserve(cells.size() + (start_was_blocked ? 1 : 0) + (used_frontier ? 1 : 0));
       if (start_was_blocked && (search_smx != smx || search_smy != smy)) {
         geometry_msgs::msg::PoseStamped start_pose;
         start_pose.header = path.header;
@@ -184,10 +387,28 @@ namespace my_nav2_planner
           pose.pose.position.x, pose.pose.position.y);
         pose.pose.position.z = 0.0;
         pose.pose.orientation.w = 1.0;  // 中间点朝向先填单位四元数
-        if (i + 1 == cells.size()) {
+        if (i + 1 == cells.size() && !used_frontier) {
           pose.pose.orientation = goal.pose.orientation;  // 最后一个点用目标朝向
         }
         path.poses.push_back(pose);
+      }
+      if (used_frontier && !path.poses.empty()) {
+        // 防止 FollowPath 把当前前沿格误判为“已到达真实终点”而提前结束导航：
+        // 沿前沿指向真实目标的方向追加一段超过 xy_goal_tolerance 的虚拟引导尾点。
+        const auto & frontier_pos = path.poses.back().pose.position;
+        const double rem_dx = gx - frontier_pos.x;
+        const double rem_dy = gy - frontier_pos.y;
+        const double rem_dist = std::hypot(rem_dx, rem_dy);
+        if (rem_dist > 0.05) {
+          const double ext = std::min(rem_dist, 0.60);
+          geometry_msgs::msg::PoseStamped tail;
+          tail.header = path.header;
+          tail.pose.position.x = frontier_pos.x + (rem_dx / rem_dist) * ext;
+          tail.pose.position.y = frontier_pos.y + (rem_dy / rem_dist) * ext;
+          tail.pose.position.z = 0.0;
+          tail.pose.orientation = goal.pose.orientation;
+          path.poses.push_back(tail);
+        }
       }
       return path;
   }

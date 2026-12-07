@@ -105,3 +105,49 @@ TEST(AStarPlannerTest, RespectsAllowUnknownParameter)
   planner.setup(&costmap, /*allow_unknown=*/false, 0.0);
   EXPECT_TRUE(planner.createPlan(makePose(sx, sy), makePose(gx, gy)).poses.empty());
 }
+
+TEST(AStarPlannerTest, ClampsOutOfBoundsGoalWhenAllowUnknownEnabled)
+{
+  // Small initial SLAM map covering [0, 2.0] x [0, 2.0]; user clicks far away at (10.0, 1.0).
+  nav2_costmap_2d::Costmap2D costmap(20, 20, 0.1, 0.0, 0.0, nav2_costmap_2d::FREE_SPACE);
+  double sx, sy;
+  costmap.mapToWorld(5, 10, sx, sy);
+
+  TestableAStarPlanner planner;
+  planner.setup(&costmap, /*allow_unknown=*/true, 0.3);
+  const auto path = planner.createPlan(makePose(sx, sy), makePose(10.0, sy));
+  ASSERT_GT(path.poses.size(), 5u);
+  // Frontier + virtual extension must advance past the right boundary (x ~ 1.95 + 0.60).
+  EXPECT_GT(path.poses.back().pose.position.x, 2.3);
+  EXPECT_NEAR(path.poses.back().pose.position.y, sy, 0.15);
+
+  // When allow_unknown is disabled, out-of-bounds goal must still be rejected.
+  planner.setup(&costmap, /*allow_unknown=*/false, 0.3);
+  EXPECT_TRUE(planner.createPlan(makePose(sx, sy), makePose(10.0, sy)).poses.empty());
+}
+
+TEST(AStarPlannerTest, PlansDownCorridorToOpeningForDiagonalOutOfBoundsGoal)
+{
+  // Reproduce SLAM corridor map [0, 7.5] x [0, 0.9] walled on north/south/west, open at east.
+  nav2_costmap_2d::Costmap2D costmap(75, 9, 0.1, 0.0, 0.0, nav2_costmap_2d::FREE_SPACE);
+  for (unsigned int x = 0; x < 75; ++x) {
+    costmap.setCost(x, 0, nav2_costmap_2d::LETHAL_OBSTACLE);
+    costmap.setCost(x, 8, nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
+  for (unsigned int y = 0; y < 9; ++y) {
+    costmap.setCost(0, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
+  double sx, sy;
+  costmap.mapToWorld(5, 4, sx, sy);
+
+  TestableAStarPlanner planner;
+  planner.setup(&costmap, /*allow_unknown=*/true, 0.5);
+  const auto path = planner.createPlan(makePose(sx, sy), makePose(9.0, 3.0));
+  ASSERT_GT(path.poses.size(), 60u);
+  // Second-to-last pose (the actual frontier cell) must reach the east opening near x = 7.45.
+  EXPECT_GT(path.poses[path.poses.size() - 2].pose.position.x, 7.0);
+  // Virtual tail must be > 0.25m beyond the frontier so FollowPath never reports false goal-reached.
+  const auto & frontier = path.poses[path.poses.size() - 2].pose.position;
+  const auto & tail = path.poses.back().pose.position;
+  EXPECT_GT(std::hypot(tail.x - frontier.x, tail.y - frontier.y), 0.5);
+}

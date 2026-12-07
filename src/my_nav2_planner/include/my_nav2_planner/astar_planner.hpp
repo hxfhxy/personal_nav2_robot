@@ -55,6 +55,12 @@ protected:
   bool findNearestFreeGoal(
     unsigned int goal_x, unsigned int goal_y,
     unsigned int & out_x, unsigned int & out_y) const;
+  // 在线 SLAM 模式下，目标位于当前地图之外或处于暂时断开的未知区时，
+  // 在当前可达区域内搜索离真实目标最近的前沿/边界格，避免沿直线截断撞墙。
+  std::vector<std::pair<unsigned int, unsigned int>> searchAstarToFrontier(
+    unsigned int start_x, unsigned int start_y,
+    double goal_wx, double goal_wy,
+    bool allow_map_border) const;
 
   bool allow_unknown_{true};
   unsigned char lethal_cost_{253};

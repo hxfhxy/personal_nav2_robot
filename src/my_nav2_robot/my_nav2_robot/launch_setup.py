@@ -314,7 +314,11 @@ def _navigation_actions(settings, share, config_dir):
         slam = IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(nav2 / 'slam_launch.py')),
             launch_arguments=launch_args.items())
-        return [TimerAction(period=5.0, actions=[slam, navigation])]
+        # 先启动 slam_toolbox 发布初始 /map 与 map -> odom，2 秒后再起 Nav2 避免代价地图启动时缺 TF。
+        return [
+            TimerAction(period=5.0, actions=[slam]),
+            TimerAction(period=7.0, actions=[navigation]),
+        ]
 
     actions = []
     map_server = LifecycleNode(
