@@ -21,24 +21,18 @@
   "mapping_3d": true,
 
   // ==================== 2. 仿真场景、二维地图与出生点 ====================
-  // Gazebo 世界文件（.world）；仓库自带三套可直接切换的场景：
-  //   1) AWS 杂乱小仓库（默认，出生点 0.0, 0.0）：
-  //      "worlds/aws_small_warehouse/worlds/no_roof_small_warehouse/no_roof_small_warehouse.world"
-  //   2) 高难度直角迷宫（出生点 -4.5, -4.5）：
-  //      "worlds/sharp_maze.world"
-  //   3) TurtleBot3 房子（出生点 -2.0, -0.8）：留空 ""
-  "world": "worlds/aws_small_warehouse/worlds/no_roof_small_warehouse/no_roof_small_warehouse.world",
+  // Gazebo 世界文件（.world）；留空 "" 使用 TurtleBot3 房子场景（turtlebot3_house.world），
+  // 迷宫场景填 "worlds/sharp_maze.world"
+  "world": "worlds/sharp_maze.world",
 
   // 已有二维占据栅格地图 YAML（mode="navigation" 且 slam=false 时生效）；
-  //   AWS 仓库: "worlds/aws_small_warehouse/maps/map.yaml"
-  //   直角迷宫: "worlds/sharp_maze.yaml"
-  //   房子默认: ""
-  "map": "worlds/aws_small_warehouse/maps/map.yaml",
+  // 留空 "" 使用仓库默认 house.yaml（换场景时需同步修改此处与下方出生点）
+  "map": "worlds/sharp_maze.yaml",
 
   // Gazebo 出生点坐标（米）。使用 AMCL 时 x_pose / y_pose 同时作为 AMCL 初始位置；
-  // AWS 仓库推荐 (0.0, 0.0, 0.01)，sharp_maze 迷宫推荐 (-4.5, -4.5, 0.01)，房子推荐 (-2.0, -0.8, 0.01)
-  "x_pose": 0.0,
-  "y_pose": 0.0,
+  // sharp_maze 迷宫推荐 (-4.5, -4.5, 0.01)，TurtleBot3 房子推荐 (-2.0, -0.8, 0.01)
+  "x_pose": -4.5,
+  "y_pose": -4.5,
   "z_pose": 0.01,
 
   // ==================== 3. 界面与通信 ====================

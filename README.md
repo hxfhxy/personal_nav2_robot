@@ -2,7 +2,7 @@
 
 用于学习 Nav2 的差速小车仿真，环境是 Ubuntu 22.04、ROS 2 Humble、Gazebo Classic 11。
 
-当前已打通 **三维雷达 → GICP 里程计 → 在线 SLAM / AMCL 定位 → Nav2（自研 A* / QP+B样条 / DWA）→ 底盘 + 实时三维点云建图** 全链路。开箱默认进入 **AWS 杂乱仓库在线 SLAM + 3D 点云同步建图导航模式**（无需预先建图），也可以在 `config/launch.json` 中一键切换内置的直角迷宫 / TurtleBot3 房子场景，或逐项切换官方插件做对照。
+当前已打通 **三维雷达 → GICP 里程计 → 在线 SLAM / AMCL 定位 → Nav2（自研 A* / QP+B样条 / DWA）→ 底盘 + 实时三维点云建图** 全链路。开箱默认进入 **直角迷宫在线 SLAM + 3D 点云同步建图导航模式**（无需预先建图），也可以在 `config/launch.json` 中一键切换 TurtleBot3 房子场景，或逐项切换官方插件做对照。
 
 ## 编译与启动
 
@@ -126,15 +126,14 @@ ros2 service call /mapping/save_map my_nav2_interfaces/srv/MapFile '{}'
 
 ## 场景和地图
 
-仓库已自带两套开箱即用的完整场景（无需额外下载 Gazebo 模型），加上系统安装的 TurtleBot3 房子共三套场景，可在 [config/launch.json](config/launch.json) 中直接切换：
+仓库自带直角迷宫场景，加上系统安装的 TurtleBot3 房子共两套场景，可在 [config/launch.json](config/launch.json) 中直接切换：
 
 | 场景 | `world` | `map`（`slam: false` 时） | 推荐出生点 `(x, y, z)` | 特点 |
 | --- | --- | --- | --- | --- |
-| **AWS 杂乱小仓库**（默认） | `worlds/aws_small_warehouse/worlds/no_roof_small_warehouse/no_roof_small_warehouse.world` | `worlds/aws_small_warehouse/maps/map.yaml` | `(0.0, 0.0, 0.01)` | 货架、纸箱、工作台、油桶、托盘车等丰富三维杂物，3D 点云层次感强（MIT-0） |
-| **高难度直角迷宫** | `worlds/sharp_maze.world` | `worlds/sharp_maze.yaml` | `(-4.5, -4.5, 0.01)` | 10m×10m 窄通道（0.88m 净宽）多 90° 盲弯，专测规划、防误回环与窄弯 DWA |
+| **高难度直角迷宫**（默认） | `worlds/sharp_maze.world` | `worlds/sharp_maze.yaml` | `(-4.5, -4.5, 0.01)` | 10m×10m 窄通道（0.88m 净宽）多 90° 盲弯，专测规划、防误回环与窄弯 DWA |
 | **TurtleBot3 房子** | `""`（留空） | `""`（留空） | `(-2.0, -0.8, 0.01)` | 多房间户型，依赖 `ros-humble-turtlebot3-gazebo` |
 
-启动器会自动探测 `.world` 上级目录中的 `models/` 并同时注入 `GAZEBO_MODEL_PATH` 与 `GAZEBO_RESOURCE_PATH`。自定义地图坐标原点不同时，可在 RViz 使用 **2D Pose Estimate** 修正初始位姿。
+启动器会自动探测外部 `.world` 上级目录中的 `models/` 并同时注入 `GAZEBO_MODEL_PATH` 与 `GAZEBO_RESOURCE_PATH`，后续接入自定义外部 Gazebo 场景也无需手配环境变量。自定义地图坐标原点不同时，可在 RViz 使用 **2D Pose Estimate** 修正初始位姿。
 
 地图、BT 和运行参数会复制到独立的 `/tmp/my_nav2_robot_*` 目录，避免 Humble 的参数重写处理中文路径时出错。
 
