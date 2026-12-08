@@ -20,9 +20,13 @@
   // 导航+建图时可在 RViz 的 Panels -> Views 双击 "3D Point Cloud" 切 3D 视角，"2D Navigation" 切回俯视
   "mapping_3d": true,
 
+  // 是否在仿真场景中自动生成带真实碰撞体的巡逻动态障碍物（书店/迷宫/房子自动匹配无碰通道）
+  "dynamic_obstacles": true,
+
   // ==================== 2. 仿真场景、二维地图与出生点 ====================
   // Gazebo 世界文件（.world）；留空 "" 使用 TurtleBot3 房子场景（turtlebot3_house.world），
-  // 迷宫场景填 "worlds/sharp_maze.world"
+  // 迷宫场景填 "worlds/sharp_maze.world"，若本地已下载 AWS 书店可改为
+  // "~/.gazebo/aws-robomaker-bookstore-world/worlds/no_roof_bookstore.world"
   "world": "worlds/sharp_maze.world",
 
   // 已有二维占据栅格地图 YAML（mode="navigation" 且 slam=false 时生效）；
@@ -30,7 +34,7 @@
   "map": "worlds/sharp_maze.yaml",
 
   // Gazebo 出生点坐标（米）。使用 AMCL 时 x_pose / y_pose 同时作为 AMCL 初始位置；
-  // sharp_maze 迷宫推荐 (-4.5, -4.5, 0.01)，TurtleBot3 房子推荐 (-2.0, -0.8, 0.01)
+  // sharp_maze 迷宫推荐 (-4.5, -4.5, 0.01)，房子推荐 (-2.0, -0.8, 0.01)，AWS 书店推荐 (-1.0, 0.0, 0.01)
   "x_pose": -4.5,
   "y_pose": -4.5,
   "z_pose": 0.01,

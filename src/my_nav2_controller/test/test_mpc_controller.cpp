@@ -64,9 +64,12 @@ public:
     weight_dw_ = 2.5;
     terminal_weight_scale_ = 2.0;
     rotate_to_heading_angle_ = 1.0;
+    yield_timeout_ = 1.5;
+    avoidance_trigger_cost_ = 180;
     admm_max_iters_ = 80;
     last_solution_.resize(0);
     aligning_heading_ = false;
+    yielding_ = false;
 
     footprint_.clear();
     const std::vector<std::pair<double, double>> vertices{
@@ -246,4 +249,92 @@ TEST(MPCControllerTest, SpeedLimitZeroRestoresDefaultMaxSpeed)
   EXPECT_NEAR(mpc.currentSpeedLimit(), 0.2, 1e-6);
   mpc.setSpeedLimit(0.0, /*percentage=*/false);
   EXPECT_NEAR(mpc.currentSpeedLimit(), 0.4, 1e-6);
+}
+
+TEST(MPCControllerTest, ActivelyDodgesAroundDynamicObstacleIntoOpenSideLane)
+{
+  nav2_costmap_2d::Costmap2D costmap(100, 100, 0.05, 0.0, 0.0, nav2_costmap_2d::FREE_SPACE);
+  // Put an oncoming pedestrian directly ahead at x in [2.40, 2.75], y in [1.80, 2.20],
+  // AND wall off the upper side (y >= 2.35) so only the lower open lane (y < 1.80) is clear!
+  for (unsigned int x = 48; x <= 55; ++x) {
+    for (unsigned int y = 36; y <= 44; ++y) {
+      costmap.setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+  for (unsigned int x = 0; x < 100; ++x) {
+    for (unsigned int y = 48; y < 56; ++y) {
+      costmap.setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+
+  TestableMPCController mpc;
+  mpc.setup(&costmap);
+  mpc.setLocalPlan({makePose(2.0, 2.0, 0.0), makePose(3.0, 2.0, 0.0), makePose(4.0, 2.0, 0.0)});
+
+  geometry_msgs::msg::Twist vel;
+  vel.linear.x = 0.25;
+  const auto cmd = mpc.computeBestTwist(makePose(2.0, 2.0, 0.0), vel);
+  // Must actively steer right (negative wz) into the open lower lane instead of sitting still!
+  EXPECT_LT(cmd.angular.z, -0.2);
+}
+
+TEST(MPCControllerTest, YieldsSmoothlyInNarrowCorridorWhenNoSidePassageExists)
+{
+  nav2_costmap_2d::Costmap2D costmap(100, 100, 0.05, 0.0, 0.0, nav2_costmap_2d::FREE_SPACE);
+  // Tight 0.65m corridor walled on both sides (y <= 1.65 and y >= 2.35), blocked ahead at x = 2.25
+  // and blocked behind at x = 1.60 so no active forward/reverse avoidance arc fits, while stopping
+  // right here is completely collision-free and safe!
+  for (unsigned int x = 0; x < 100; ++x) {
+    for (unsigned int y = 0; y <= 33; ++y) {
+      costmap.setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+    for (unsigned int y = 47; y < 100; ++y) {
+      costmap.setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+  for (unsigned int y = 34; y <= 46; ++y) {
+    for (unsigned int x = 44; x <= 48; ++x) {
+      costmap.setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+    for (unsigned int x = 31; x <= 33; ++x) {
+      costmap.setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+  TestableMPCController mpc;
+  mpc.setup(&costmap);
+  mpc.setLocalPlan({makePose(2.0, 2.0, 0.0), makePose(3.0, 2.0, 0.0), makePose(4.0, 2.0, 0.0)});
+
+  geometry_msgs::msg::Twist vel;
+  vel.linear.x = 0.05;
+  const auto yield_cmd = mpc.computeBestTwist(makePose(2.0, 2.0, 0.0), vel);
+  EXPECT_NEAR(yield_cmd.linear.x, 0.0, 1e-6);
+  EXPECT_NEAR(yield_cmd.angular.z, 0.0, 1e-6);
+}
+
+TEST(MPCControllerTest, ProactivelySteersAroundOncomingObstacleOneMeterAhead)
+{
+  nav2_costmap_2d::Costmap2D costmap(100, 100, 0.05, 0.0, 0.0, nav2_costmap_2d::FREE_SPACE);
+  // Pedestrian 1.0m ahead on the path at x in [2.95, 3.25], y in [1.80, 2.20], upper lane walled.
+  // Even before the short 0.48m MPC rollout collides, active avoidance must proactively initiate
+  // a smooth detour into the open lower lane (negative wz) while maintaining forward progress!
+  for (unsigned int x = 59; x <= 65; ++x) {
+    for (unsigned int y = 36; y <= 44; ++y) {
+      costmap.setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+  for (unsigned int x = 0; x < 100; ++x) {
+    for (unsigned int y = 48; y < 56; ++y) {
+      costmap.setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+
+  TestableMPCController mpc;
+  mpc.setup(&costmap);
+  mpc.setLocalPlan({makePose(2.0, 2.0, 0.0), makePose(3.0, 2.0, 0.0), makePose(4.5, 2.0, 0.0)});
+
+  geometry_msgs::msg::Twist vel;
+  vel.linear.x = 0.35;
+  const auto cmd = mpc.computeBestTwist(makePose(2.0, 2.0, 0.0), vel);
+  EXPECT_GT(cmd.linear.x, 0.10);
+  EXPECT_LT(cmd.angular.z, -0.2);
 }

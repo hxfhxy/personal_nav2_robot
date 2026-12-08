@@ -62,9 +62,26 @@ protected:
     double goal_wx, double goal_wy,
     bool allow_map_border) const;
 
+  // 检查上一周期路径的剩余后缀在当前代价地图中是否依然无碰撞，避免 1 Hz 重规划在两条绕行路间反复横跳。
+  bool extractValidLastPlanSuffix(
+    const geometry_msgs::msg::PoseStamped & start,
+    const geometry_msgs::msg::PoseStamped & goal,
+    nav_msgs::msg::Path & suffix,
+    double & remaining_length) const;
+  static double computePathLength(const nav_msgs::msg::Path & path);
+  static bool isDepartureReversal(
+    const nav_msgs::msg::Path & old_path,
+    const nav_msgs::msg::Path & new_path);
+
   bool allow_unknown_{true};
   unsigned char lethal_cost_{253};
   double tolerance_{0.5};
+  double path_hysteresis_ratio_{0.82};
+  double reversal_hysteresis_ratio_{0.65};
+  nav_msgs::msg::Path last_plan_;
+  geometry_msgs::msg::Point last_goal_;
+  bool has_last_plan_{false};
+  bool last_plan_was_frontier_{false};
 };
 
 }  // namespace my_nav2_planner

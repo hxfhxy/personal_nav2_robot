@@ -8,6 +8,7 @@ ament_python_install_package(${PROJECT_NAME})
 
 install(PROGRAMS
   scripts/ground_truth_tf.py
+  scripts/dynamic_obstacles.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

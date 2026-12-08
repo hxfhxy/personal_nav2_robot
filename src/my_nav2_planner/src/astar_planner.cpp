@@ -33,19 +33,31 @@ namespace my_nav2_planner
         rclcpp::ParameterValue(static_cast<int>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE)));
       nav2_util::declare_parameter_if_not_declared(
         node, name + ".tolerance", rclcpp::ParameterValue(0.5));
+      nav2_util::declare_parameter_if_not_declared(
+        node, name + ".path_hysteresis_ratio", rclcpp::ParameterValue(0.82));
+      nav2_util::declare_parameter_if_not_declared(
+        node, name + ".reversal_hysteresis_ratio", rclcpp::ParameterValue(0.65));
 
       node->get_parameter(name + ".allow_unknown", allow_unknown_);
       int lethal = static_cast<int>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE);
       node->get_parameter(name + ".lethal_cost", lethal);
       lethal_cost_ = static_cast<unsigned char>(std::clamp(lethal, 1, 254));
       node->get_parameter(name + ".tolerance", tolerance_);
+      node->get_parameter(name + ".path_hysteresis_ratio", path_hysteresis_ratio_);
+      node->get_parameter(name + ".reversal_hysteresis_ratio", reversal_hysteresis_ratio_);
+      path_hysteresis_ratio_ = std::clamp(path_hysteresis_ratio_, 0.1, 1.0);
+      reversal_hysteresis_ratio_ = std::clamp(reversal_hysteresis_ratio_, 0.1, 1.0);
       if (!std::isfinite(tolerance_) || tolerance_ < 0.0) {
         tolerance_ = 0.0;
       }
+      has_last_plan_ = false;
+      last_plan_was_frontier_ = false;
     }
 
   void MyAStarPlanner::cleanup(){
     RCLCPP_INFO(logger_, "Cleaning up MyAStarPlanner");
+    has_last_plan_ = false;
+    last_plan_.poses.clear();
   }
 
   void MyAStarPlanner::activate(){
@@ -53,6 +65,7 @@ namespace my_nav2_planner
   }
   void MyAStarPlanner::deactivate(){
     RCLCPP_INFO(logger_, "Deactivating MyAStarPlanner");
+    has_last_plan_ = false;
   }
 
   // 返回 true = 这格不能走。
@@ -289,6 +302,148 @@ namespace my_nav2_planner
     return cells;
   }
 
+  double MyAStarPlanner::computePathLength(const nav_msgs::msg::Path & path)
+  {
+    double len = 0.0;
+    for (size_t i = 1; i < path.poses.size(); ++i) {
+      const auto & a = path.poses[i - 1].pose.position;
+      const auto & b = path.poses[i].pose.position;
+      len += std::hypot(b.x - a.x, b.y - a.y);
+    }
+    return len;
+  }
+
+  bool MyAStarPlanner::isDepartureReversal(
+    const nav_msgs::msg::Path & old_path,
+    const nav_msgs::msg::Path & new_path)
+  {
+    auto heading_vec = [](const nav_msgs::msg::Path & p, double & vx, double & vy) -> bool {
+      if (p.poses.size() < 2) {
+        return false;
+      }
+      const auto & p0 = p.poses.front().pose.position;
+      double acc = 0.0;
+      size_t pick = p.poses.size() - 1;
+      for (size_t i = 1; i < p.poses.size(); ++i) {
+        const auto & a = p.poses[i - 1].pose.position;
+        const auto & b = p.poses[i].pose.position;
+        acc += std::hypot(b.x - a.x, b.y - a.y);
+        if (acc >= 0.50) {
+          pick = i;
+          break;
+        }
+      }
+      const auto & pt = p.poses[pick].pose.position;
+      const double dx = pt.x - p0.x;
+      const double dy = pt.y - p0.y;
+      const double n = std::hypot(dx, dy);
+      if (n < 0.08) {
+        return false;
+      }
+      vx = dx / n;
+      vy = dy / n;
+      return true;
+    };
+
+    double ox = 0.0, oy = 0.0, nx = 0.0, ny = 0.0;
+    if (!heading_vec(old_path, ox, oy) || !heading_vec(new_path, nx, ny)) {
+      return false;
+    }
+    // 初始出发方向夹角 > 90° 视为反向绕行拓扑切换
+    return (ox * nx + oy * ny) < 0.0;
+  }
+
+  bool MyAStarPlanner::extractValidLastPlanSuffix(
+    const geometry_msgs::msg::PoseStamped & start,
+    const geometry_msgs::msg::PoseStamped & goal,
+    nav_msgs::msg::Path & suffix,
+    double & remaining_length) const
+  {
+    if (!has_last_plan_ || last_plan_was_frontier_ || last_plan_.poses.size() < 2) {
+      return false;
+    }
+    const double gx = goal.pose.position.x;
+    const double gy = goal.pose.position.y;
+    if (std::hypot(gx - last_goal_.x, gy - last_goal_.y) > 0.15) {
+      return false;
+    }
+    const auto & last_end = last_plan_.poses.back().pose.position;
+    if (std::hypot(gx - last_end.x, gy - last_end.y) > tolerance_ + 0.15) {
+      return false;
+    }
+
+    const double sx = start.pose.position.x;
+    const double sy = start.pose.position.y;
+    size_t best_idx = 0;
+    double best_dist = std::numeric_limits<double>::infinity();
+    for (size_t i = 0; i < last_plan_.poses.size(); ++i) {
+      const auto & p = last_plan_.poses[i].pose.position;
+      const double d = std::hypot(p.x - sx, p.y - sy);
+      if (d < best_dist) {
+        best_dist = d;
+        best_idx = i;
+      }
+    }
+    if (best_dist > 0.45) {
+      return false;
+    }
+
+    const double res = std::max(costmap_->getResolution(), 1e-3);
+    auto segment_clear = [&](double ax, double ay, double bx, double by, bool skip_start) {
+      const double len = std::hypot(bx - ax, by - ay);
+      const int steps = std::max(1, static_cast<int>(std::ceil(len / res)));
+      for (int k = skip_start ? 1 : 0; k <= steps; ++k) {
+        const double t = static_cast<double>(k) / static_cast<double>(steps);
+        unsigned int mx = 0, my = 0;
+        if (!costmap_->worldToMap(ax + (bx - ax) * t, ay + (by - ay) * t, mx, my) ||
+          isBlocked(mx, my))
+        {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const auto & anchor = last_plan_.poses[best_idx].pose.position;
+    if (!segment_clear(sx, sy, anchor.x, anchor.y, /*skip_start=*/true)) {
+      return false;
+    }
+    for (size_t i = best_idx; i < last_plan_.poses.size(); ++i) {
+      const auto & p = last_plan_.poses[i].pose.position;
+      unsigned int mx = 0, my = 0;
+      if (!costmap_->worldToMap(p.x, p.y, mx, my) || isBlocked(mx, my)) {
+        return false;
+      }
+      if (i + 1 < last_plan_.poses.size()) {
+        const auto & q = last_plan_.poses[i + 1].pose.position;
+        if (!segment_clear(p.x, p.y, q.x, q.y, /*skip_start=*/true)) {
+          return false;
+        }
+      }
+    }
+
+    suffix.header.frame_id = global_frame_;
+    suffix.header.stamp = clock_->now();
+    suffix.poses.clear();
+    suffix.poses.reserve(last_plan_.poses.size() - best_idx + 1);
+    if (best_dist > res) {
+      geometry_msgs::msg::PoseStamped sp;
+      sp.header = suffix.header;
+      sp.pose = start.pose;
+      suffix.poses.push_back(sp);
+    }
+    for (size_t i = best_idx; i < last_plan_.poses.size(); ++i) {
+      auto ps = last_plan_.poses[i];
+      ps.header = suffix.header;
+      if (i + 1 == last_plan_.poses.size()) {
+        ps.pose.orientation = goal.pose.orientation;
+      }
+      suffix.poses.push_back(ps);
+    }
+    remaining_length = computePathLength(suffix);
+    return suffix.poses.size() >= 2;
+  }
+
   nav_msgs::msg::Path MyAStarPlanner::createPlan(
     const geometry_msgs::msg::PoseStamped & start,
     const geometry_msgs::msg::PoseStamped & goal){
@@ -410,6 +565,36 @@ namespace my_nav2_planner
           path.poses.push_back(tail);
         }
       }
+
+      // 路径滞回防抖：同一目标 1 Hz 重规划时，只要上一周期剩余路径依然无碰撞，
+      // 仅当新路径显著更短时才切换（若涉及 >90° 反向绕行切换，要求更严格的收益门槛）。
+      if (!used_frontier) {
+        nav_msgs::msg::Path old_suffix;
+        double old_len = 0.0;
+        if (extractValidLastPlanSuffix(start, goal, old_suffix, old_len)) {
+          const double new_len = computePathLength(path);
+          const bool reversal = isDepartureReversal(old_suffix, path);
+          const double threshold = reversal
+            ? (reversal_hysteresis_ratio_ * old_len - 0.50)
+            : (path_hysteresis_ratio_ * old_len - 0.40);
+          if (new_len >= threshold) {
+            last_plan_ = old_suffix;
+            last_goal_ = goal.pose.position;
+            has_last_plan_ = true;
+            last_plan_was_frontier_ = false;
+            return old_suffix;
+          }
+          RCLCPP_INFO_THROTTLE(
+            logger_, *clock_, 2000,
+            "Switching global path (old=%.2fm -> new=%.2fm, reversal=%s)",
+            old_len, new_len, reversal ? "true" : "false");
+        }
+      }
+
+      last_plan_ = path;
+      last_goal_ = goal.pose.position;
+      has_last_plan_ = !path.poses.empty();
+      last_plan_was_frontier_ = used_frontier;
       return path;
   }
 

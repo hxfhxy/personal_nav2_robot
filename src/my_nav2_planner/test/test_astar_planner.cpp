@@ -151,3 +151,61 @@ TEST(AStarPlannerTest, PlansDownCorridorToOpeningForDiagonalOutOfBoundsGoal)
   const auto & tail = path.poses.back().pose.position;
   EXPECT_GT(std::hypot(tail.x - frontier.x, tail.y - frontier.y), 0.5);
 }
+
+TEST(AStarPlannerTest, KeepsCommittedRouteWithHomotopyHysteresis)
+{
+  // Central obstacle island creating two competing routes:
+  // Initially upper shortcut is blocked so planner commits to lower route;
+  // then upper shortcut opens slightly shorter -> planner must keep valid lower route
+  // instead of oscillating 180 deg back and forth!
+  nav2_costmap_2d::Costmap2D costmap(60, 60, 0.1, 0.0, 0.0, nav2_costmap_2d::FREE_SPACE);
+  // Central island wall from x=20..40, y=20..40
+  for (unsigned int x = 20; x <= 40; ++x) {
+    for (unsigned int y = 20; y <= 40; ++y) {
+      costmap.setCost(x, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+  // Temporarily block upper passage y=41..59 at x=30
+  for (unsigned int y = 41; y < 60; ++y) {
+    costmap.setCost(30, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
+  double sx, sy, gx, gy;
+  costmap.mapToWorld(15, 34, sx, sy);  // closer to upper passage once it opens!
+  costmap.mapToWorld(45, 34, gx, gy);
+
+  TestableAStarPlanner planner;
+  planner.setup(&costmap, /*allow_unknown=*/true, 0.3);
+  const auto first = planner.createPlan(makePose(sx, sy), makePose(gx, gy));
+  ASSERT_GT(first.poses.size(), 10u);
+  // Committed to lower passage (min y < 2.0 m)
+  double first_min_y = 100.0;
+  for (const auto & p : first.poses) {
+    first_min_y = std::min(first_min_y, p.pose.position.y);
+  }
+  EXPECT_LT(first_min_y, 2.0);
+
+  // Now open the upper passage (which would be a ~180 deg U-turn and slightly shorter).
+  for (unsigned int y = 41; y < 60; ++y) {
+    costmap.setCost(30, y, nav2_costmap_2d::FREE_SPACE);
+  }
+  const auto second = planner.createPlan(makePose(sx, sy), makePose(gx, gy));
+  ASSERT_GT(second.poses.size(), 10u);
+  double second_min_y = 100.0;
+  for (const auto & p : second.poses) {
+    second_min_y = std::min(second_min_y, p.pose.position.y);
+  }
+  // Hysteresis must preserve the committed valid lower route!
+  EXPECT_LT(second_min_y, 2.0);
+
+  // If the lower passage ACTUALLY becomes blocked, planner must switch immediately to upper!
+  for (unsigned int y = 0; y < 20; ++y) {
+    costmap.setCost(30, y, nav2_costmap_2d::LETHAL_OBSTACLE);
+  }
+  const auto third = planner.createPlan(makePose(sx, sy), makePose(gx, gy));
+  ASSERT_GT(third.poses.size(), 10u);
+  double third_max_y = 0.0;
+  for (const auto & p : third.poses) {
+    third_max_y = std::max(third_max_y, p.pose.position.y);
+  }
+  EXPECT_GT(third_max_y, 4.0);
+}

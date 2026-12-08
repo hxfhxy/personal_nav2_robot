@@ -104,11 +104,16 @@ protected:
 
   // 碰撞与足迹检查（与 MyDWAController 保持完全一致的安全语义）。
   unsigned char costAt(double wx, double wy) const;
+  unsigned char bodyCenterCost(const Pose2D & pose) const;
   bool isCenterBlocked(unsigned char cost, bool allow_inscribed) const;
   bool isFootprintCellBlocked(unsigned char cost) const;
   int footprintCollisionCount(double x, double y, double yaw) const;
   bool footprintCollides(double x, double y, double yaw) const;
   bool trajectoryCollides(const std::vector<Pose2D> & traj, bool allow_inscribed_center) const;
+  unsigned char trajectoryMaxCenterCost(const std::vector<Pose2D> & traj) const;
+  double normalizedCost(unsigned char cost) const;
+  double forwardClearance(const Pose2D & pose, double max_dist, double & max_cost_out) const;
+  bool isPathBlockedAhead(double current_progress, double lookahead_dist) const;
 
   std::vector<Pose2D> rolloutControlSequence(
     const Pose2D & start,
@@ -116,6 +121,14 @@ protected:
   std::vector<Pose2D> projectConstantTwist(
     const Pose2D & start, const geometry_msgs::msg::Twist & velocity,
     double vx, double wz, double duration) const;
+
+  // 主动局部避障：当 MPC 标称轨迹碰障或进入动态障碍高膨胀区时，主动搜索远离障碍且推进路径的侧绕弧线。
+  bool computeActiveAvoidanceTwist(
+    const Pose2D & start, const geometry_msgs::msg::Twist & velocity,
+    double current_progress, bool allow_reverse,
+    geometry_msgs::msg::Twist & out_twist,
+    std::vector<Pose2D> & out_traj,
+    double & out_probe_cost) const;
 
   geometry_msgs::msg::Twist escapeTwist(
     const Pose2D & start, const geometry_msgs::msg::Twist & velocity);
@@ -138,6 +151,9 @@ protected:
   std::vector<double> plan_v_ref_;
   Eigen::VectorXd last_solution_;
   bool aligning_heading_{false};
+  bool yielding_{false};
+  rclcpp::Time yield_start_time_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time yield_cooldown_until_{0, 0, RCL_ROS_TIME};
   rclcpp::Logger logger_{rclcpp::get_logger("MyMPCController")};
   rclcpp::Clock::SharedPtr clock_;
   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr predicted_path_pub_;
@@ -157,6 +173,7 @@ protected:
   double goal_yaw_tolerance_{0.10};
   double escape_reverse_speed_{0.25};
   std::vector<std::pair<double, double>> footprint_;
+  double body_center_x_{0.0};
   bool check_footprint_{true};
   bool allow_unknown_{true};
 
@@ -174,6 +191,8 @@ protected:
   double weight_dw_{2.5};
   double terminal_weight_scale_{2.0};
   double rotate_to_heading_angle_{1.0};
+  double yield_timeout_{1.5};
+  unsigned int avoidance_trigger_cost_{130};
   int admm_max_iters_{80};
 };
 

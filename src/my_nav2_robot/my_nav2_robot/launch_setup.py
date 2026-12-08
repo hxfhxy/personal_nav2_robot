@@ -49,7 +49,7 @@ _CHOICES = {
     **{key: tuple(entry[2]) for key, entry in _PLUGINS.items()},
 }
 _BOOLEANS = (
-    'slam', 'mapping_3d', 'gui', 'rviz', 'local_only', 'use_sim_time',
+    'slam', 'mapping_3d', 'dynamic_obstacles', 'gui', 'rviz', 'local_only', 'use_sim_time',
     'simulation_rviz', 'joint_state_gui',
 )
 _PATHS = (
@@ -302,12 +302,19 @@ def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
                    '-x', str(settings['x_pose']), '-y', str(settings['y_pose']),
                    '-z', str(settings['z_pose']), '-timeout', '120'],
         parameters=[clock])
+    post_spawn = []
     if settings['gui']:
-        gui = IncludeLaunchDescription(
-            PythonLaunchDescriptionSource(str(gazebo / 'launch/gzclient.launch.py')))
+        post_spawn.append(IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(gazebo / 'launch/gzclient.launch.py'))))
+    if settings['dynamic_obstacles']:
+        post_spawn.append(Node(
+            package='my_nav2_robot', executable='dynamic_obstacles.py',
+            name='dynamic_obstacles', output='screen',
+            parameters=[{**clock, 'world_file': world}]))
+    if post_spawn:
         actions.append(RegisterEventHandler(OnProcessExit(
             target_action=spawn_entity,
-            on_exit=lambda event, _: [gui] if event.returncode == 0 else [])))
+            on_exit=lambda event, _: post_spawn if event.returncode == 0 else [])))
     actions.append(spawn_entity)
     return actions
 

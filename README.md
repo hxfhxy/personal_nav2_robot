@@ -2,7 +2,7 @@
 
 用于学习 Nav2 的差速小车仿真，环境是 Ubuntu 22.04、ROS 2 Humble、Gazebo Classic 11。
 
-当前已打通 **三维雷达 → GICP 里程计 → 在线 SLAM / AMCL 定位 → Nav2（自研 A* / QP+B样条 / DWA）→ 底盘 + 实时三维点云建图** 全链路。开箱默认进入 **直角迷宫在线 SLAM + 3D 点云同步建图导航模式**（无需预先建图），也可以在 `config/launch.json` 中一键切换 TurtleBot3 房子场景，或逐项切换官方插件做对照。
+当前已打通 **三维雷达 → GICP 里程计 → 在线 SLAM / AMCL 定位 → Nav2（自研 A* / QP+B样条 / Hybrid LTV-MPC & DWA）→ 底盘 + 实时三维点云建图 + 动态巡逻障碍主动避障** 全链路。开箱默认进入 **直角迷宫在线 SLAM + 3D 点云建图 + 动态障碍主动避障导航模式**（无需预先建图），也可以在 `config/launch.json` 中一键切换 TurtleBot3 房子 / 本地 AWS 书店场景，或逐项切换官方插件做对照。
 
 ## 编译与启动
 
@@ -61,13 +61,13 @@ ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
 
 ## 一次替换一个模块
 
-行为树中的实例名是 GridBased、SmoothPath 和 FollowPath。`launch.json` 选择它们对应的插件类。默认组合是 `astar`、`qp`、`dwa`，可以逐项切换做对照。
+行为树中的实例名是 GridBased、SmoothPath 和 FollowPath。`launch.json` 选择它们对应的插件类。默认组合是 `astar`、`qp`、`mpc`，同时开启 `"dynamic_obstacles": true` 自动生成带物理碰撞体的巡逻行人，可以逐项切换做对照。
 
-- `planner` 可选 `astar` 或 `navfn`。
+- `planner` 可选 `astar`（含目标导向前沿搜索与同伦路径滞回防抖）或 `navfn`。
 - `smoother` 可选 `qp` 或 `simple`。
-- `controller` 可选 `dwa` 或 `dwb`。
+- `controller` 可选 `mpc`（自写 Frenet LTV-MPC + 主动局部避障，发布 `/mpc/predicted_trajectory`）、`dwa` 或 `dwb`。
 
-自写 DWA 每周期把 map 下的路径变换到局部代价地图的 odom 坐标系，再进行路径匹配。
+自写 `MyMPCController` / `MyDWAController` 每周期把 map 下的路径变换到局部 3D VoxelLayer 代价地图（odom 坐标系），进行曲率前瞻速度规划、主动侧绕避障与整车足迹安全校验。
 
 ## 关键帧与局部子地图前端
 

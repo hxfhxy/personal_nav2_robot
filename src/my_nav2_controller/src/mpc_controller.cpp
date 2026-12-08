@@ -34,7 +34,17 @@ void MyMPCController::configure(
   costmap_ = costmap_ros->getCostmap();
 
   footprint_.clear();
+  body_center_x_ = 0.0;
   const auto vertices = costmap_ros->getRobotFootprint();
+  if (!vertices.empty()) {
+    double min_fx = vertices.front().x;
+    double max_fx = vertices.front().x;
+    for (const auto & v : vertices) {
+      min_fx = std::min(min_fx, v.x);
+      max_fx = std::max(max_fx, v.x);
+    }
+    body_center_x_ = 0.5 * (min_fx + max_fx);
+  }
   for (size_t i = 0; i < vertices.size(); ++i) {
     const auto & a = vertices[i];
     const auto & b = vertices[(i + 1) % vertices.size()];
@@ -84,6 +94,8 @@ void MyMPCController::configure(
   declare("mpc_weight_dw", 2.5);
   declare("mpc_terminal_weight_scale", 2.0);
   declare("mpc_rotate_to_heading_angle", 1.0);
+  declare("mpc_yield_timeout", 1.5);
+  declare("mpc_avoidance_trigger_cost", 130);
   declare("mpc_admm_max_iters", 80);
 
   node->get_parameter(name + ".max_vel_x", max_vel_x_);
@@ -116,6 +128,10 @@ void MyMPCController::configure(
   node->get_parameter(name + ".mpc_weight_dw", weight_dw_);
   node->get_parameter(name + ".mpc_terminal_weight_scale", terminal_weight_scale_);
   node->get_parameter(name + ".mpc_rotate_to_heading_angle", rotate_to_heading_angle_);
+  node->get_parameter(name + ".mpc_yield_timeout", yield_timeout_);
+  int avoid_cost = 180;
+  node->get_parameter(name + ".mpc_avoidance_trigger_cost", avoid_cost);
+  avoidance_trigger_cost_ = static_cast<unsigned int>(std::clamp(avoid_cost, 1, 253));
   node->get_parameter(name + ".mpc_admm_max_iters", admm_max_iters_);
 
   horizon_ = std::clamp(horizon_, 3, 30);
@@ -123,10 +139,12 @@ void MyMPCController::configure(
   sim_granularity_ = std::max(sim_granularity_, 0.01);
   max_lat_accel_ = std::max(max_lat_accel_, 0.05);
   min_corner_vel_ = std::clamp(min_corner_vel_, 0.05, std::max(max_vel_x_, 0.05));
+  yield_timeout_ = std::max(yield_timeout_, 0.0);
   admm_max_iters_ = std::clamp(admm_max_iters_, 10, 300);
   speed_limit_ = max_vel_x_;
   last_solution_.resize(0);
   aligning_heading_ = false;
+  yielding_ = false;
 
   RCLCPP_INFO(
     logger_,
@@ -717,6 +735,213 @@ bool MyMPCController::trajectoryCollides(
   return false;
 }
 
+unsigned char MyMPCController::bodyCenterCost(const Pose2D & pose) const
+{
+  const unsigned char c0 = costAt(pose.x, pose.y);
+  if (std::abs(body_center_x_) < 1e-3) {
+    return c0;
+  }
+  const unsigned char c1 = costAt(
+    pose.x + body_center_x_ * std::cos(pose.yaw),
+    pose.y + body_center_x_ * std::sin(pose.yaw));
+  if (c0 == nav2_costmap_2d::NO_INFORMATION) {
+    return allow_unknown_ ? c1 : nav2_costmap_2d::LETHAL_OBSTACLE;
+  }
+  if (c1 == nav2_costmap_2d::NO_INFORMATION) {
+    return allow_unknown_ ? c0 : nav2_costmap_2d::LETHAL_OBSTACLE;
+  }
+  return std::max(c0, c1);
+}
+
+unsigned char MyMPCController::trajectoryMaxCenterCost(const std::vector<Pose2D> & traj) const
+{
+  unsigned char max_cost = 0;
+  for (size_t k = 1; k < traj.size(); ++k) {
+    const unsigned char c = bodyCenterCost(traj[k]);
+    if (c == nav2_costmap_2d::NO_INFORMATION) {
+      if (!allow_unknown_) {
+        return nav2_costmap_2d::LETHAL_OBSTACLE;
+      }
+      continue;
+    }
+    max_cost = std::max(max_cost, c);
+  }
+  return max_cost;
+}
+
+double MyMPCController::normalizedCost(unsigned char cost) const
+{
+  if (cost == nav2_costmap_2d::NO_INFORMATION) {
+    return allow_unknown_ ? 0.0 : 1.0;
+  }
+  return static_cast<double>(cost) / 254.0;
+}
+
+double MyMPCController::forwardClearance(
+  const Pose2D & pose, double max_dist, double & max_cost_out) const
+{
+  const bool use_footprint = check_footprint_ && footprint_.size() >= 3;
+  const double step = std::max(0.05, sim_granularity_);
+  const int steps = std::max(1, static_cast<int>(std::ceil(max_dist / step)));
+  const double c = std::cos(pose.yaw);
+  const double s = std::sin(pose.yaw);
+  double cleared = 0.0;
+  max_cost_out = 0.0;
+  for (int i = 1; i <= steps; ++i) {
+    const double d = std::min(max_dist, step * static_cast<double>(i));
+    const double x = pose.x + d * c;
+    const double y = pose.y + d * s;
+    const unsigned char cost = costAt(x, y);
+    if (isCenterBlocked(cost, /*allow_inscribed=*/false) ||
+      (use_footprint && footprintCollides(x, y, pose.yaw)))
+    {
+      max_cost_out = 1.0;
+      return cleared;
+    }
+    max_cost_out = std::max(max_cost_out, normalizedCost(cost));
+    cleared = d;
+  }
+  return cleared;
+}
+
+bool MyMPCController::isPathBlockedAhead(double current_progress, double lookahead_dist) const
+{
+  if (plan_s_.empty() || local_plan_.poses.empty()) {
+    return false;
+  }
+  const double s_end = std::min(plan_s_.back(), current_progress + lookahead_dist);
+  const double step = std::max(0.08, sim_granularity_);
+  for (double s = current_progress + 0.15; s <= s_end; s += step) {
+    const auto pt = samplePathAt(s);
+    if (isCenterBlocked(costAt(pt.x, pt.y), /*allow_inscribed=*/false)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool MyMPCController::computeActiveAvoidanceTwist(
+  const Pose2D & start, const geometry_msgs::msg::Twist & velocity,
+  double current_progress, bool allow_reverse,
+  geometry_msgs::msg::Twist & out_twist,
+  std::vector<Pose2D> & out_traj,
+  double & out_probe_cost) const
+{
+  // 全速度域采样目标 (vx, wz)，由 projectConstantTwist 按真实加减速约束积分；
+  // 输出指令再限幅到单步动态窗口，既能快速拉出大曲率绕行弧线又保证底盘平滑。
+  const double v_cap = std::max(min_vel_x_, std::min(max_vel_x_, speed_limit_));
+  const double vx_lo = allow_reverse ? -std::max(0.0, escape_reverse_speed_) : 0.0;
+  const double vx_hi = v_cap;
+  const double wz_lo = -max_vel_theta_;
+  const double wz_hi = max_vel_theta_;
+  if (vx_lo > vx_hi || wz_lo > wz_hi) {
+    return false;
+  }
+
+  const int nvx = allow_reverse ? 11 : 8;
+  const int nwz = 21;
+  const double vx_step = (vx_hi - vx_lo) / static_cast<double>(nvx - 1);
+  const double wz_step = (wz_hi - wz_lo) / static_cast<double>(nwz - 1);
+  const double avoid_horizon = std::max(1.3, static_cast<double>(horizon_) * dt_ + 0.1);
+  const double probe_dist = 0.70;
+  const double remaining_to_goal =
+    plan_s_.empty() ? 1.0 : std::max(0.0, plan_s_.back() - current_progress);
+  const double min_forward_clear = std::min(0.30, std::max(0.0, remaining_to_goal - goal_tolerance_));
+  const double min_s = std::max(0.0, current_progress - 0.5);
+  const double max_s = current_progress + 2.5;
+  const double lookahead_s = plan_s_.empty() ? 0.0 : std::min(plan_s_.back(), current_progress + 0.80);
+  const auto lookahead_pt = samplePathAt(lookahead_s);
+
+  double best_score = -std::numeric_limits<double>::infinity();
+  double best_vx = 0.0;
+  double best_wz = 0.0;
+  out_probe_cost = 1.0;
+  bool found = false;
+
+  for (int i = 0; i < nvx; ++i) {
+    const double vx = vx_lo + vx_step * static_cast<double>(i);
+    for (int j = 0; j < nwz; ++j) {
+      const double wz = wz_lo + wz_step * static_cast<double>(j);
+      // 主动避障不选原地静止（原地停交给后面的安全礼让逻辑判定）
+      if (std::abs(vx) < 0.04 && std::abs(wz) < 0.15) {
+        continue;
+      }
+
+      const auto traj = projectConstantTwist(start, velocity, vx, wz, avoid_horizon);
+      if (trajectoryCollides(traj, /*allow_inscribed_center=*/false)) {
+        continue;
+      }
+
+      const auto & end = traj.back();
+      double probe_cost = 0.0;
+      const double cleared = forwardClearance(end, probe_dist, probe_cost);
+      // 拒绝“低速直冲障碍前几厘米急停”或“转向贴墙死胡同”的短视解
+      if (vx >= -0.02 && cleared < min_forward_clear) {
+        continue;
+      }
+
+      // 同时衡量全轨迹最大障碍代价、末端障碍代价与末端前方开阔度，把车拉向无障碍空侧通道
+      double max_obs = 0.0;
+      for (size_t k = 1; k < traj.size(); ++k) {
+        max_obs = std::max(max_obs, normalizedCost(bodyCenterCost(traj[k])));
+      }
+      const double end_obs = normalizedCost(bodyCenterCost(end));
+
+      auto match = matchPath(end.x, end.y, min_s, max_s);
+      if (!std::isfinite(match.distance)) {
+        match = matchPath(end.x, end.y);
+      }
+      const double heading_to_goal = std::atan2(lookahead_pt.y - end.y, lookahead_pt.x - end.x);
+      const double head_err = std::abs(normAngle(end.yaw - heading_to_goal));
+
+      const double reverse_penalty = (vx < 0.0) ? (0.45 + 0.6 * std::abs(vx)) : 0.0;
+      // 原地纯转动不会脱离当前位置，避免“原地左右摆头蹭低代价格”替代真正的前进绕行
+      const double in_place_penalty = (std::abs(vx) < 0.05) ? 0.55 : 0.0;
+      const double smooth_penalty =
+        0.15 * std::abs(vx - velocity.linear.x) + 0.06 * std::abs(wz - velocity.angular.z);
+      // 对称迎面相遇时微弱偏好向右避让（靠右通行），防止左右抖动
+      const double right_hand_bias = -0.02 * wz;
+      const double score =
+        -2.6 * max_obs -
+        1.6 * end_obs +
+        1.8 * (cleared / probe_dist) -
+        1.4 * probe_cost -
+        1.1 * match.remaining -
+        0.45 * match.distance -
+        0.25 * head_err +
+        0.35 * vx -
+        reverse_penalty -
+        in_place_penalty -
+        smooth_penalty +
+        right_hand_bias;
+
+      if (!found || score > best_score) {
+        best_score = score;
+        found = true;
+        best_vx = vx;
+        best_wz = wz;
+        out_traj = traj;
+        out_probe_cost = probe_cost;
+      }
+    }
+  }
+  if (!found) {
+    return false;
+  }
+
+  // 输出指令按平滑执行窗口限幅，下一控制周期会沿所选避障弧线继续加速/转向
+  const double dt_cmd = 0.20;
+  out_twist.linear.x = std::clamp(
+    best_vx,
+    std::max(vx_lo, velocity.linear.x - std::abs(decel_lim_x_) * dt_cmd),
+    std::min(vx_hi, velocity.linear.x + std::abs(acc_lim_x_) * dt_cmd));
+  out_twist.angular.z = std::clamp(
+    best_wz,
+    std::max(wz_lo, velocity.angular.z - std::abs(decel_lim_theta_) * dt_cmd),
+    std::min(wz_hi, velocity.angular.z + std::abs(acc_lim_theta_) * dt_cmd));
+  return true;
+}
+
 std::vector<Pose2D> MyMPCController::rolloutControlSequence(
   const Pose2D & start,
   const std::vector<std::pair<double, double>> & controls) const
@@ -786,53 +1011,58 @@ geometry_msgs::msg::Twist MyMPCController::escapeTwist(
   const int nwz = 15;
   const double vx_step = (vx_hi - vx_lo) / static_cast<double>(nvx - 1);
   const double wz_step = (wz_hi - wz_lo) / static_cast<double>(nwz - 1);
-  const double escape_time = 0.45;
   const bool use_footprint = check_footprint_ && footprint_.size() >= 3;
   const int start_hits = use_footprint ? footprintCollisionCount(start.x, start.y, start.yaw) : 0;
 
   double best_score = -std::numeric_limits<double>::infinity();
   bool found = false;
-  for (int i = 0; i < nvx; ++i) {
-    const double vx = vx_lo + vx_step * static_cast<double>(i);
-    for (int j = 0; j < nwz; ++j) {
-      const double wz = wz_lo + wz_step * static_cast<double>(j);
-      if (std::abs(vx) < 0.03 && std::abs(wz) < 0.1) {
-        continue;
-      }
-      const auto traj = projectConstantTwist(start, velocity, vx, wz, escape_time);
-      bool safe = true;
-      for (size_t k = 1; k < traj.size(); ++k) {
-        if (isCenterBlocked(costAt(traj[k].x, traj[k].y), /*allow_inscribed=*/true)) {
-          safe = false;
-          break;
+  // 先用短时域 0.45s 敏捷脱困；若从静止起步被动态障碍贴近车尾，则扩大至 0.70s 保证能彻底拉出安全距
+  for (const double escape_time : {0.45, 0.70}) {
+    for (int i = 0; i < nvx; ++i) {
+      const double vx = vx_lo + vx_step * static_cast<double>(i);
+      for (int j = 0; j < nwz; ++j) {
+        const double wz = wz_lo + wz_step * static_cast<double>(j);
+        if (std::abs(vx) < 0.03 && std::abs(wz) < 0.1) {
+          continue;
         }
-        if (use_footprint) {
-          const int hits = footprintCollisionCount(traj[k].x, traj[k].y, traj[k].yaw);
-          if (hits > start_hits) {
+        const auto traj = projectConstantTwist(start, velocity, vx, wz, escape_time);
+        bool safe = true;
+        for (size_t k = 1; k < traj.size(); ++k) {
+          if (isCenterBlocked(costAt(traj[k].x, traj[k].y), /*allow_inscribed=*/true)) {
             safe = false;
             break;
           }
+          if (use_footprint) {
+            const int hits = footprintCollisionCount(traj[k].x, traj[k].y, traj[k].yaw);
+            if (hits > start_hits) {
+              safe = false;
+              break;
+            }
+          }
+        }
+        if (!safe) {
+          continue;
+        }
+        const auto & end = traj.back();
+        if (use_footprint && footprintCollisionCount(end.x, end.y, end.yaw) > 0) {
+          continue;
+        }
+        const unsigned char end_cost = bodyCenterCost(end);
+        const double end_penalty = (end_cost == nav2_costmap_2d::NO_INFORMATION)
+          ? (allow_unknown_ ? 128.0 : 254.0)
+          : static_cast<double>(end_cost);
+        const auto match = matchPath(end.x, end.y);
+        const double score = -end_penalty - 40.0 * match.distance - 20.0 * match.remaining;
+        if (!found || score > best_score) {
+          best_score = score;
+          found = true;
+          best.linear.x = vx;
+          best.angular.z = wz;
         }
       }
-      if (!safe) {
-        continue;
-      }
-      const auto & end = traj.back();
-      if (use_footprint && footprintCollisionCount(end.x, end.y, end.yaw) > 0) {
-        continue;
-      }
-      const unsigned char end_cost = costAt(end.x, end.y);
-      const double end_penalty = (end_cost == nav2_costmap_2d::NO_INFORMATION)
-        ? (allow_unknown_ ? 128.0 : 254.0)
-        : static_cast<double>(end_cost);
-      const auto match = matchPath(end.x, end.y);
-      const double score = -end_penalty - 40.0 * match.distance - 20.0 * match.remaining;
-      if (!found || score > best_score) {
-        best_score = score;
-        found = true;
-        best.linear.x = vx;
-        best.angular.z = wz;
-      }
+    }
+    if (found) {
+      break;
     }
   }
   if (!found) {
@@ -917,8 +1147,8 @@ geometry_msgs::msg::Twist MyMPCController::computeBestTwist(
 
   Pose2D start{pose.pose.position.x, pose.pose.position.y, getYaw(pose.pose)};
 
-  // 1. 车心已在膨胀带或致命格：先安全脱困
-  const unsigned char start_cost = costAt(start.x, start.y);
+  // 1. 车体几何中心已在膨胀带或致命格：先安全脱困
+  const unsigned char start_cost = bodyCenterCost(start);
   if (isCenterBlocked(start_cost, /*allow_inscribed=*/false)) {
     RCLCPP_WARN_THROTTLE(
       logger_, *clock_, 2000, "MPC robot center in blocked cost (%u), escaping", start_cost);
@@ -994,7 +1224,14 @@ geometry_msgs::msg::Twist MyMPCController::computeBestTwist(
   std::vector<std::pair<double, double>> controls;
   if (solveMpcHorizon(start, velocity, ref, controls) && !controls.empty()) {
     const auto traj = rolloutControlSequence(start, controls);
-    if (!trajectoryCollides(traj, /*allow_inscribed_center=*/false)) {
+    const bool nominal_collides = trajectoryCollides(traj, /*allow_inscribed_center=*/false);
+    const unsigned char nominal_max_cost =
+      nominal_collides ? nav2_costmap_2d::LETHAL_OBSTACLE : trajectoryMaxCenterCost(traj);
+    const bool path_blocked_ahead = isPathBlockedAhead(robot_match.progress, 1.15);
+
+    // 标称 MPC 既无碰撞、未逼近障碍高膨胀区、且前方 1.15m 路径畅通 -> 输出丝滑 MPC 最优控制
+    if (!nominal_collides && nominal_max_cost < avoidance_trigger_cost_ && !path_blocked_ahead) {
+      yielding_ = false;
       best.linear.x = controls.front().first;
       best.angular.z = controls.front().second;
       publishPredictedPath(traj, local_plan_.header.frame_id);
@@ -1006,36 +1243,70 @@ geometry_msgs::msg::Twist MyMPCController::computeBestTwist(
       return best;
     }
 
-    // 6. 标称 MPC 预测轨迹碰墙/遇突发障碍：先按比例降速保持转向，仍碰撞时尝试短时原地对准前瞻方向
-    for (const double scale : {0.6, 0.3}) {
-      auto scaled = controls;
-      for (auto & u : scaled) {
-        u.first *= scale;
-      }
-      const auto scaled_traj = rolloutControlSequence(start, scaled);
-      if (!trajectoryCollides(scaled_traj, /*allow_inscribed_center=*/false)) {
-        best.linear.x = scaled.front().first;
-        best.angular.z = scaled.front().second;
-        publishPredictedPath(scaled_traj, local_plan_.header.frame_id);
+    // 6. 主动局部避障层：标称轨迹碰障、进入高膨胀区或前方 1.15m 路径被动态障碍截断时，提前主动侧绕
+    const auto brake_traj = projectConstantTwist(start, velocity, 0.0, 0.0, 0.50);
+    const bool brake_safe =
+      !trajectoryCollides(brake_traj, /*allow_inscribed_center=*/false) &&
+      trajectoryMaxCenterCost(brake_traj) < avoidance_trigger_cost_;
+    const bool allow_reverse = (start_cost >= avoidance_trigger_cost_) || !brake_safe;
+
+    geometry_msgs::msg::Twist avoid_twist;
+    std::vector<Pose2D> avoid_traj;
+    double avoid_probe_cost = 1.0;
+    if (computeActiveAvoidanceTwist(
+        start, velocity, robot_match.progress, allow_reverse,
+        avoid_twist, avoid_traj, avoid_probe_cost))
+    {
+      const unsigned char avoid_max_cost = trajectoryMaxCenterCost(avoid_traj);
+      const bool avoid_moves = std::abs(avoid_twist.linear.x) >= 0.06;
+      const bool early_clear_bypass =
+        path_blocked_ahead && avoid_moves &&
+        avoid_probe_cost < 0.50 && avoid_max_cost < avoidance_trigger_cost_;
+      const bool safer_moving_detour = avoid_moves && (avoid_max_cost + 20 < nominal_max_cost);
+      if (nominal_collides || early_clear_bypass || safer_moving_detour) {
+        yielding_ = false;
+        last_solution_.resize(0);
+        publishPredictedPath(avoid_traj, local_plan_.header.frame_id);
         RCLCPP_WARN_THROTTLE(
-          logger_, *clock_, 1500,
-          "MPC nominal rollout collided; applying safe speed scale %.1f (vx=%.2f, wz=%.2f)",
-          scale, best.linear.x, best.angular.z);
-        return best;
+          logger_, *clock_, 1000,
+          "MPC active obstacle avoidance (nominal_cost=%u path_blocked=%d -> avoid_cost=%u, vx=%.2f, wz=%.2f)",
+          nominal_max_cost, static_cast<int>(path_blocked_ahead), avoid_max_cost,
+          avoid_twist.linear.x, avoid_twist.angular.z);
+        return avoid_twist;
       }
     }
-    const double turn_wz = std::clamp(2.0 * heading_err, -max_vel_theta_, max_vel_theta_);
-    if (std::abs(turn_wz) > 0.15) {
-      const auto turn_traj = projectConstantTwist(start, velocity, 0.0, turn_wz, 0.45);
-      if (!trajectoryCollides(turn_traj, /*allow_inscribed_center=*/false)) {
-        best.linear.x = 0.0;
-        best.angular.z = turn_wz;
-        publishPredictedPath(turn_traj, local_plan_.header.frame_id);
-        return best;
+
+    // 标称只是轻擦膨胀边界或前方 1.15m 被挡但暂无更优侧绕 -> 允许按标称 MPC 谨慎接近或等待全局重规划
+    if (!nominal_collides) {
+      yielding_ = false;
+      best.linear.x = controls.front().first;
+      best.angular.z = controls.front().second;
+      publishPredictedPath(traj, local_plan_.header.frame_id);
+      return best;
+    }
+
+    // 7. 若无主动侧绕空间：仅当原地刹停处于低代价安全区（非迎面撞来）时短时礼让，否则立刻安全退让
+    if (yield_timeout_ > 0.0) {
+      const auto now = clock_->now();
+      if (now >= yield_cooldown_until_ && brake_safe) {
+        if (!yielding_) {
+          yielding_ = true;
+          yield_start_time_ = now;
+        }
+        const double waited = (now - yield_start_time_).seconds();
+        if (waited <= yield_timeout_) {
+          publishPredictedPath(brake_traj, local_plan_.header.frame_id);
+          RCLCPP_INFO_THROTTLE(
+            logger_, *clock_, 1000,
+            "MPC yielding for obstacle ahead (waited %.1fs / %.1fs)", waited, yield_timeout_);
+          return best;
+        }
+        yield_cooldown_until_ = now + rclcpp::Duration::from_seconds(1.0);
       }
     }
   }
 
+  yielding_ = false;
   RCLCPP_WARN_THROTTLE(
     logger_, *clock_, 2000, "MPC rollout blocked, attempting collision-checked escape");
   last_solution_.resize(0);
