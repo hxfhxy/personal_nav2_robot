@@ -179,6 +179,21 @@ controller_server:
       heading_lookahead: 0.35
       velocity_weight: 0.2
       obstacle_weight: 0.12
+      # MyMPCController 专属参数（切 controller:="mpc" 时生效）：曲率前瞻速度规划 + LTV-MPC
+      mpc_horizon: 12
+      mpc_dt: 0.1
+      mpc_max_lat_accel: 0.45
+      mpc_min_corner_vel: 0.12
+      mpc_weight_lat: 28.0
+      mpc_weight_lon: 6.0
+      mpc_weight_yaw: 8.0
+      mpc_weight_v: 1.0
+      mpc_weight_w: 0.5
+      mpc_weight_dv: 4.0
+      mpc_weight_dw: 2.5
+      mpc_terminal_weight_scale: 2.0
+      mpc_rotate_to_heading_angle: 1.0
+      mpc_admm_max_iters: 80
       linear_granularity: 0.05
       angular_granularity: 0.025
       transform_tolerance: 1.0

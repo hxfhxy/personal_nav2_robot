@@ -33,7 +33,8 @@ _PLUGINS = {
         'astar': 'my_nav2_planner/MyAStarPlanner'}),
     'controller': ('controller_server', 'FollowPath', {
         'dwb': 'dwb_core::DWBLocalPlanner',
-        'dwa': 'my_nav2_controller/MyDWAController'}),
+        'dwa': 'my_nav2_controller/MyDWAController',
+        'mpc': 'my_nav2_controller/MyMPCController'}),
     'smoother': ('smoother_server', 'SmoothPath', {
         'simple': 'nav2_smoother::SimpleSmoother',
         'qp': 'my_nav2_smoother/MyQpSmoother'}),

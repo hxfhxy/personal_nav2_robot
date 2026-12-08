@@ -75,8 +75,8 @@
   // 路径平滑器插件（BT 实例 SmoothPath）："qp"（自写 QP+B样条）或 "simple"（Nav2 官方 SimpleSmoother）
   "smoother": "qp",
 
-  // 局部控制器插件（BT 实例 FollowPath）："dwa"（自写 DWA）或 "dwb"（Nav2 官方 DWB）
-  "controller": "dwa",
+  // 局部控制器插件（BT 实例 FollowPath）："mpc"（自写 LTV-MPC）、"dwa"（自写 DWA）或 "dwb"（Nav2 官方 DWB）
+  "controller": "mpc",
 
   // ==================== 5. 归档目录与自定义参数 YAML ====================
   // 三维建图长期归档目录（必须填写尚不存在的新目录，如 "~/nav2_maps/session_01"）；
