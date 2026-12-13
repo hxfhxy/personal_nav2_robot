@@ -1,6 +1,7 @@
 <?xml version="1.0"?>
 <robot xmlns:xacro="http://www.ros.org/wiki/xacro" name="my_nav2_robot">
   <xacro:arg name="lidar_type" default="gpu_ray"/>
+  <xacro:arg name="use_imu" default="false"/>
 
   <!-- Minimal two-wheel differential drive + caster + 16-beam 3D lidar.
        base_link sits at axle height so the chassis box does not rest on the ground. -->
@@ -136,6 +137,38 @@
     <child link="caster_link"/>
     <origin xyz="-0.15 0 ${caster_radius-wheel_radius}" rpy="0 0 0"/>
   </joint>
+
+  <xacro:if value="$(arg use_imu)">
+    <!-- IMU 位于轮轴中心，传感器与底盘同向，不改变车体质量和碰撞几何。 -->
+    <link name="imu_link"/>
+    <joint name="imu_joint" type="fixed">
+      <parent link="base_link"/>
+      <child link="imu_link"/>
+    </joint>
+    <gazebo reference="base_link">
+      <sensor name="imu" type="imu">
+        <always_on>true</always_on>
+        <update_rate>200</update_rate>
+        <imu>
+          <angular_velocity>
+            <x><noise type="gaussian"><stddev>0.002</stddev></noise></x>
+            <y><noise type="gaussian"><stddev>0.002</stddev></noise></y>
+            <z><noise type="gaussian"><stddev>0.002</stddev></noise></z>
+          </angular_velocity>
+          <linear_acceleration>
+            <x><noise type="gaussian"><stddev>0.02</stddev></noise></x>
+            <y><noise type="gaussian"><stddev>0.02</stddev></noise></y>
+            <z><noise type="gaussian"><stddev>0.02</stddev></noise></z>
+          </linear_acceleration>
+        </imu>
+        <plugin name="gazebo_ros_imu" filename="libgazebo_ros_imu_sensor.so">
+          <ros><remapping>~/out:=/imu</remapping></ros>
+          <frame_name>imu_link</frame_name>
+          <initial_orientation_as_reference>false</initial_orientation_as_reference>
+        </plugin>
+      </sensor>
+    </gazebo>
+  </xacro:if>
 
   <link name="laser_link">
     <visual>

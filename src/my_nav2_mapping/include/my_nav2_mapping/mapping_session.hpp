@@ -45,7 +45,7 @@ class MappingSession
 {
 public:
   MappingSession(std::string frame, double voxel_leaf, size_t max_voxels,
-    const std::filesystem::path & archive_directory);
+    const std::filesystem::path & archive_directory, bool remove_dynamic_voxels = false);
   void add(const Keyframe & frame);
   MapData data() const;
   size_t pointCount() const {return voxels_.size();}
@@ -59,11 +59,18 @@ private:
     bool operator==(const Index & other) const {return x == other.x && y == other.y && z == other.z;}
   };
   struct Hash {size_t operator()(const Index & index) const;};
-  struct Cell {Eigen::Vector3d sum{Eigen::Vector3d::Zero()}; uint64_t count{0};};
+  struct Cell
+  {
+    Eigen::Vector3d sum{Eigen::Vector3d::Zero()};
+    uint64_t count{0};
+    uint32_t keyframe_hits{0};
+    uint32_t clear_misses{0};
+  };
   using Voxels = std::unordered_map<Index, Cell, Hash>;
   std::string frame_;
   double voxel_leaf_;
   size_t max_voxels_;
+  bool remove_dynamic_voxels_{false};
   std::filesystem::path directory_;
   Voxels voxels_;
   std::vector<ArchivedKeyframe> keyframes_;

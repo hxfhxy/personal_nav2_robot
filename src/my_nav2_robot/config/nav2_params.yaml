@@ -231,33 +231,33 @@ local_costmap:
       # URDF 车体 x ∈ [-0.28, +0.12]（雷达前缘 +0.13）、轮宽 y ∈ [-0.195, +0.195]；
       # 留约 1~2 cm 安全余量，去掉原来多出 9 cm 的前部虚空足迹以减少窄弯卡角。
       footprint: "[[0.15, 0.205], [0.15, -0.205], [-0.29, -0.205], [-0.29, 0.205]]"
-      plugins: ["static_layer", "voxel_layer", "inflation_layer"]
+      plugins: ["static_layer", "temporal_voxel_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
         map_topic: /map
-      voxel_layer:
-        plugin: "nav2_costmap_2d::VoxelLayer"
+      temporal_voxel_layer:
+        plugin: "my_nav2_costmap/TemporalVoxelLayer"
         enabled: True
-        publish_voxel_map: False
-        origin_z: 0.0
+        topic: /points
+        publish_marked_cloud: True
         z_resolution: 0.10
-        z_voxels: 16
-        max_obstacle_height: 1.5
-        mark_threshold: 0
-        observation_sources: cloud
-        cloud:
-          topic: /points
-          max_obstacle_height: 1.5
-          # 3D VoxelLayer 按高度分层清空：穿桌底的低层射线不会误清高层桌面，消除桌面闪烁
-          min_obstacle_height: 0.25
-          clearing: True
-          marking: True
-          data_type: "PointCloud2"
-          raytrace_max_range: 3.5
-          raytrace_min_range: 0.0
-          obstacle_max_range: 3.0
-          obstacle_min_range: 0.10
+        min_obstacle_height: 0.25
+        max_obstacle_height: 1.50
+        obstacle_min_range: 0.30
+        obstacle_max_range: 3.0
+        clear_max_range: 3.5
+        min_elevation_deg: -15.0
+        max_elevation_deg: 15.0
+        num_azimuth_bins: 360
+        num_elevation_bins: 16
+        az_neighbor_radius: 1
+        visibility_margin: 0.20
+        free_decay_time: 0.15
+        free_clear_hits: 2
+        occluded_decay_time: 1.0
+        filter_self_box: True
+        transform_tolerance: 0.5
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.0
@@ -276,33 +276,33 @@ global_costmap:
       resolution: 0.05
       transform_tolerance: 1.0
       track_unknown_space: true
-      plugins: ["static_layer", "voxel_layer", "inflation_layer"]
+      plugins: ["static_layer", "temporal_voxel_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
         footprint_clearing_enabled: False
-      voxel_layer:
-        plugin: "nav2_costmap_2d::VoxelLayer"
+      temporal_voxel_layer:
+        plugin: "my_nav2_costmap/TemporalVoxelLayer"
         enabled: True
-        publish_voxel_map: False
-        origin_z: 0.0
+        topic: /points
+        publish_marked_cloud: False
         z_resolution: 0.10
-        z_voxels: 16
-        max_obstacle_height: 1.5
-        mark_threshold: 0
-        observation_sources: cloud
-        cloud:
-          topic: /points
-          max_obstacle_height: 1.5
-          # 扩大全局观测/清空半径至 5.5m/6.0m，避免桌面在 2.5m 处反复出现与消失
-          min_obstacle_height: 0.25
-          clearing: True
-          marking: True
-          data_type: "PointCloud2"
-          raytrace_max_range: 6.0
-          raytrace_min_range: 0.0
-          obstacle_max_range: 5.5
-          obstacle_min_range: 0.10
+        min_obstacle_height: 0.25
+        max_obstacle_height: 1.50
+        obstacle_min_range: 0.30
+        obstacle_max_range: 5.5
+        clear_max_range: 6.0
+        min_elevation_deg: -15.0
+        max_elevation_deg: 15.0
+        num_azimuth_bins: 360
+        num_elevation_bins: 16
+        az_neighbor_radius: 1
+        visibility_margin: 0.20
+        free_decay_time: 0.25
+        free_clear_hits: 1
+        occluded_decay_time: 0.0
+        filter_self_box: True
+        transform_tolerance: 0.5
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 5.0
@@ -463,5 +463,5 @@ slam_toolbox:
     minimum_distance_penalty: 0.5
     use_response_expansion: false
     # 提高占据判定阈值至多数投票，使路过的动态障碍在激光穿透后自动从 /map 清除鬼影
-    min_pass_through: 3
-    occupancy_threshold: 0.55
+    min_pass_through: 4
+    occupancy_threshold: 0.60

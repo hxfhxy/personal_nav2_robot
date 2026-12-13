@@ -32,6 +32,7 @@
   <exec_depend>nav2_navfn_planner</exec_depend>
   <exec_depend>my_nav2_planner</exec_depend>
   <exec_depend>my_nav2_controller</exec_depend>
+  <exec_depend>my_nav2_costmap</exec_depend>
   <exec_depend>my_nav2_smoother</exec_depend>
   <exec_depend>my_nav2_frontend</exec_depend>
   <exec_depend>my_nav2_mapping</exec_depend>

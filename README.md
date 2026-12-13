@@ -2,7 +2,7 @@
 
 用于学习 Nav2 的差速小车仿真，环境是 Ubuntu 22.04、ROS 2 Humble、Gazebo Classic 11。
 
-当前已打通 **三维雷达 → GICP 里程计 → 在线 SLAM / AMCL 定位 → Nav2（自研 A* / QP+B样条 / Hybrid LTV-MPC & DWA）→ 底盘 + 实时三维点云建图 + 动态巡逻障碍主动避障** 全链路。开箱默认进入 **直角迷宫在线 SLAM + 3D 点云建图 + 动态障碍主动避障导航模式**（无需预先建图），也可以在 `config/launch.json` 中一键切换 TurtleBot3 房子 / 本地 AWS 书店场景，或逐项切换官方插件做对照。
+当前已打通 **三维雷达 → GICP 里程计 → 在线 SLAM / AMCL 定位 → Nav2（自研 A* / QP+B样条 / Hybrid LTV-MPC & DWA）→ 底盘 + 实时三维点云建图** 全链路。当前配置使用本地 AWS 书店，启用在线 SLAM、3D 点云建图和巡逻行人。没有安装书店资源时，可以在 `config/launch.json` 中切换到仓库自带的直角迷宫或 TurtleBot3 房子。
 
 ## 编译与启动
 
@@ -61,13 +61,13 @@ ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
 
 ## 一次替换一个模块
 
-行为树中的实例名是 GridBased、SmoothPath 和 FollowPath。`launch.json` 选择它们对应的插件类。默认组合是 `astar`、`qp`、`mpc`，同时开启 `"dynamic_obstacles": true` 自动生成带物理碰撞体的巡逻行人，可以逐项切换做对照。
+行为树中的实例名是 GridBased、SmoothPath 和 FollowPath。`launch.json` 选择它们对应的插件类。默认组合是 `astar`、`qp`、`mpc`，可以逐项切换做对照。`"dynamic_obstacles": true` 只在 AWS 书店生成带碰撞体的巡逻行人。
 
 - `planner` 可选 `astar`（含目标导向前沿搜索与同伦路径滞回防抖）或 `navfn`。
 - `smoother` 可选 `qp` 或 `simple`。
 - `controller` 可选 `mpc`（自写 Frenet LTV-MPC + 主动局部避障，发布 `/mpc/predicted_trajectory`）、`dwa` 或 `dwb`。
 
-自写 `MyMPCController` / `MyDWAController` 每周期把 map 下的路径变换到局部 3D VoxelLayer 代价地图（odom 坐标系），进行曲率前瞻速度规划、主动侧绕避障与整车足迹安全校验。
+自写 `MyMPCController` / `MyDWAController` 每周期把 map 下的路径变换到自研时空体素层 `my_nav2_costmap/TemporalVoxelLayer`（odom 坐标系），基于球面深度图可见性在保留静态悬空桌面的同时实时清除移动行人拖尾残影，再进行曲率前瞻速度规划、主动侧绕避障与整车足迹安全校验。
 
 ## 关键帧与局部子地图前端
 
@@ -75,7 +75,11 @@ JSON 的 `frontend_mode` 默认为 `scan_to_submap`，即关键帧局部子地�
 
 点云仍经过原来的自车 / 地面过滤和 0.15 m 降采样。第一帧建立关键帧；相对最后一个关键帧移动至少 0.4 m，或转动至少 0.25 rad，就增加关键帧。关键帧保留完整三维雷达位姿和该帧点云，统一变换到初始雷达坐标系；每次从当前位置附近挑选关键帧，合并并降采样成局部子地图。当前点云配准到这张子地图，直接得到绝对局部位姿。历史仅由成功接受的点云更新，配准失败、跳变或时间戳异常的帧不进入关键帧。
 
-配准使用最后接受的位姿作为初值；时间间隔连续且不超过 0.5 s 时，使用有界恒速预测。子地图未变化时复用目标点云、KD 树和协方差。默认最多保留 60 个关键帧，选用 8 m 内最近的 10 个组成子地图，子地图体素为 0.2 m。半径内没有关键帧时使用最近的一帧尝试配准；旧关键帧按时间淘汰。
+子地图模式从上一次配准成功的位姿出发，在帧间隔连续且不超过 0.5 s 时使用有界恒速预测。子地图未变化时复用目标点云、KD 树和协方差。默认最多保留 60 个关键帧，选用 8 m 内最近的 10 个组成子地图，子地图体素为 0.12 m。半径内没有关键帧时使用最近的一帧尝试配准，旧关键帧按时间淘汰。
+
+在 `config/launch.json` 设置 `"use_imu": true` 后运行 `./run.sh`，Gazebo 会在 `/imu` 发布 200 Hz 的 IMU 数据。两种 GICP 模式都按点云时间戳积分上次成功配准以来的角速度，利用静态 TF 转到底盘系，补偿雷达安装偏移后给出旋转初值。平地模式只用绕底盘 Z 轴的角速度。最终位姿由 GICP 配准确定，平移预测沿用原有逻辑。启动日志出现 `Using IMU angular velocity for GICP rotation prediction` 表示前端已用上 IMU。
+
+设为 `false` 或使用缺少此字段的旧配置时，前端使用纯雷达预测。开启后，若缺少覆盖当前时间段的有效样本、采样中断超过 20 ms 或预测转角越界，该帧也会回退到纯雷达预测。仿真真值里程计模式只发布传感器数据，不运行 GICP。
 
 前端节点参数位于 `src/my_nav2_frontend/config/frontend_params.yaml`。可以在 JSON 的 `frontend_params_file` 指定自定义 YAML。启动时，JSON 的 `frontend_mode` 决定节点的 `alignment_mode`。
 
@@ -86,7 +90,7 @@ JSON 的 `frontend_mode` 默认为 `scan_to_submap`，即关键帧局部子地�
 
 两项订阅的 Durability 都是 Transient Local，后开 RViz 也能收到当前数据。单看局部地图时把 RViz 的 Fixed Frame 设为 `odom`。在正常导航的 `map` 固定系中，RViz 会通过 TF 把点云和关键帧变换过来。导航使用平面 `/odom`，关键帧和配准内部保留三维位姿。单独运行前端节点并将其 `publish_navigation_odom` 设为 `false` 时，调试话题使用原始 `lidar_odom` 系和雷达位姿。
 
-这是有界的局部里程计地图。全局点云积累和保存由下面的独立三维建图模块提供；回环检测、位姿图优化、IMU 融合和点云运动去畸变仍未加入。配准的地面过滤针对当前平地小车仿真；上下坡等三维运动需要重新设计该预处理。AMCL 继续负责导航中的全局定位修正。
+这是有界的局部里程计地图。全局点云积累和保存由下面的独立三维建图模块提供。当前 IMU 用于旋转预测，三维前端尚未加入加速度积分、零偏估计和逐点运动去畸变。三维建图尚未加入回环检测和位姿图优化。导航中的全局定位由在线 SLAM 或已知地图下的 AMCL 提供。
 
 ## 三维点云建图（第一阶段）
 
@@ -96,7 +100,7 @@ JSON 的 `frontend_mode` 默认为 `scan_to_submap`，即关键帧局部子地�
 
 建图输入 `/frontend/mapping_keyframe` 将点云、完整三维雷达位姿、编号和采集时间放在同一条消息中。建图点云去掉自车和非有限点，**保留地面**，按 0.1 m 降采样；配准仍沿用原来的离地结构过滤。消息位姿为 `T_odom_lidar`，包含外参杆臂和 z / roll / pitch，建图不会使用平面 `/odom` 代替它。
 
-全局地图按 0.1 m 体素累计质心，默认最多 200 万体素；关键帧点云逐帧落盘，内存保留体素和关键帧位姿 / 文件索引。局部前端仍最多保留 60 帧，早期全局关键帧不会被一起淘汰。收到跳号或前端重启造成的编号冲突时，建图暂停并报错，避免悄悄混入不完整或不同原点的数据；已有地图仍可保存。
+全局地图按 0.1 m 体素累计质心，默认最多 200 万体素，并默认开启 `remove_dynamic_voxels` 基于后续关键帧可见性自动清理移动行人 3D 残影；关键帧点云逐帧落盘，内存保留体素和关键帧位姿 / 文件索引。局部前端仍最多保留 60 帧，早期全局关键帧不会被一起淘汰。收到跳号或前端重启造成的编号冲突时，建图暂停并报错，避免悄悄混入不完整或不同原点的数据；已有地图仍可保存。
 
 `launch.json` 的 `mapping_directory` 可指定一个**尚不存在**的长期归档目录，例如 `~/nav2_maps/session_01`。
 
@@ -126,11 +130,11 @@ ros2 service call /mapping/save_map my_nav2_interfaces/srv/MapFile '{}'
 
 ## 场景和地图
 
-仓库自带直角迷宫场景，加上系统安装的 TurtleBot3 房子共两套场景，可在 [config/launch.json](config/launch.json) 中直接切换：
+可在 [config/launch.json](config/launch.json) 中切换场景。AWS 书店使用本地 `~/.gazebo/aws-robomaker-bookstore-world` 下的资源。
 
 | 场景 | `world` | `map`（`slam: false` 时） | 推荐出生点 `(x, y, z)` | 特点 |
 | --- | --- | --- | --- | --- |
-| **高难度直角迷宫**（默认） | `worlds/sharp_maze.world` | `worlds/sharp_maze.yaml` | `(-4.5, -4.5, 0.01)` | 10m×10m 窄通道（0.88m 净宽）多 90° 盲弯，专测规划、防误回环与窄弯 DWA |
+| **高难度直角迷宫** | `worlds/sharp_maze.world` | `worlds/sharp_maze.yaml` | `(-4.5, -4.5, 0.01)` | 10m×10m 窄通道（0.88m 净宽）多 90° 盲弯，专测规划、防误回环与窄弯 DWA |
 | **TurtleBot3 房子** | `""`（留空） | `""`（留空） | `(-2.0, -0.8, 0.01)` | 多房间户型，依赖 `ros-humble-turtlebot3-gazebo` |
 
 启动器会自动探测外部 `.world` 上级目录中的 `models/` 并同时注入 `GAZEBO_MODEL_PATH` 与 `GAZEBO_RESOURCE_PATH`，后续接入自定义外部 Gazebo 场景也无需手配环境变量。自定义地图坐标原点不同时，可在 RViz 使用 **2D Pose Estimate** 修正初始位姿。
@@ -163,7 +167,7 @@ GICP 默认使用关键帧局部子地图。在线建图时由 `slam_toolbox` �
 
 ## 验证
 
-全量单元测试与节点回归（5 个包共 33 项测试，不需要 Gazebo）：
+全量单元测试与节点回归覆盖 5 个包，可在不启动 Gazebo 的情况下运行。
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -172,4 +176,4 @@ colcon test --packages-select my_nav2_planner my_nav2_smoother my_nav2_controlle
 colcon test-result --verbose
 ```
 
-覆盖 A* 避障/只读脱困/越界前沿搜索、QP 带状求解/细粒度重采样/碰撞回退、DWA 轮廓避障/脱困/限速、GICP 两种前端配准与跳变拒绝回归，以及三维建图体素融合与快照往返测试。
+覆盖 A* 避障/只读脱困/越界前沿搜索、QP 带状求解/细粒度重采样/碰撞回退、DWA 轮廓避障/脱困/限速、陀螺仪分段积分与缺测回退、GICP 两种前端配准与跳变拒绝回归，以及三维建图体素融合与快照往返测试。

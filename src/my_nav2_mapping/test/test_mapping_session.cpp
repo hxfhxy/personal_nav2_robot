@@ -111,3 +111,44 @@ TEST_F(MappingTest, ArchiveWriteFailureLeavesMapAndHistoryUnchanged)
   EXPECT_EQ(session.pointCount(), 1u);
   EXPECT_EQ(session.keyframes().size(), 1u);
 }
+
+TEST_F(MappingTest, RemovesDynamicObstacleVoxelsSeenThroughByLaterKeyframes)
+{
+  MappingSession session("odom", 0.1, 10000, directory / "live", /*remove_dynamic_voxels=*/true);
+
+  auto make_scan = [](uint64_t id, bool with_pedestrian) {
+      Keyframe kf;
+      kf.id = id;
+      kf.stamp_ns = static_cast<int64_t>(id + 1) * 500000000;
+      kf.sensor_frame = "laser";
+      kf.pose.translation() = Eigen::Vector3d(0.0, 0.0, 0.25);
+      auto cloud = std::make_shared<Cloud>();
+      // Static wall at x=4.0m
+      for (double y = -1.0; y <= 1.001; y += 0.1) {
+        for (double z = 0.0; z <= 0.8; z += 0.1) {
+          cloud->push_back(pcl::PointXYZ(4.0f, static_cast<float>(y), static_cast<float>(z)));
+        }
+      }
+      // Dynamic pedestrian at x=2.0m, y=0.0m only in frame 0
+      if (with_pedestrian) {
+        cloud->push_back(pcl::PointXYZ(2.0f, 0.0f, 0.30f));
+        cloud->push_back(pcl::PointXYZ(2.0f, 0.0f, 0.50f));
+      }
+      kf.cloud = cloud;
+      return kf;
+    };
+
+  session.add(make_scan(0, /*with_pedestrian=*/true));
+  session.add(make_scan(1, /*with_pedestrian=*/false));
+  session.add(make_scan(2, /*with_pedestrian=*/false));
+
+  const auto map = session.data();
+  int ped_voxels = 0;
+  int wall_voxels = 0;
+  for (const auto & p : *map.cloud) {
+    if (std::abs(p.x - 2.0f) < 0.3f) {++ped_voxels;}
+    if (std::abs(p.x - 4.0f) < 0.3f) {++wall_voxels;}
+  }
+  EXPECT_EQ(ped_voxels, 0);
+  EXPECT_GT(wall_voxels, 20);
+}

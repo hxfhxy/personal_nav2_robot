@@ -1,9 +1,11 @@
 #include "my_nav2_mapping/mapping_session.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -91,8 +93,9 @@ size_t MappingSession::Hash::operator()(const Index & index) const
 }
 
 MappingSession::MappingSession(std::string frame, double leaf, size_t max_voxels,
-  const fs::path & archive_directory)
-: frame_(std::move(frame)), voxel_leaf_(leaf), max_voxels_(max_voxels)
+  const fs::path & archive_directory, bool remove_dynamic_voxels)
+: frame_(std::move(frame)), voxel_leaf_(leaf), max_voxels_(max_voxels),
+  remove_dynamic_voxels_(remove_dynamic_voxels)
 {
   if (frame_.empty() || !std::isfinite(leaf) || leaf <= 0 || max_voxels == 0) {
     throw std::invalid_argument("Invalid map frame, voxel size or capacity");
@@ -156,6 +159,87 @@ void MappingSession::add(const Keyframe & frame)
     auto & cell = voxels_[entry.first];
     cell.sum += entry.second.sum;
     cell.count += entry.second.count;
+    ++cell.keyframe_hits;
+    cell.clear_misses = 0;
+  }
+
+  // 可选动态鬼影清理：用当前关键帧构建粗粒度球面深度图，剔除仅出现少数帧且随后被多次穿透的动障体素
+  if (remove_dynamic_voxels_ && !keyframes_.empty()) {
+    constexpr int kNumAz = 180;
+    constexpr int kNumEl = 16;
+    constexpr double kPi = 3.14159265358979323846;
+    constexpr double kTwoPi = 2.0 * kPi;
+    constexpr double kMinEl = -15.0 * kPi / 180.0;
+    constexpr double kMaxEl = 15.0 * kPi / 180.0;
+    constexpr double kElScale = static_cast<double>(kNumEl - 1) / (kMaxEl - kMinEl);
+    constexpr double kClearMinRange = 1.0;
+    constexpr double kClearMaxRange = 5.5;
+    constexpr double kVisibilityMargin = 0.30;
+    constexpr double kMinDynamicHeight = 0.25;
+
+    std::vector<float> range_img(static_cast<size_t>(kNumAz * kNumEl),
+      std::numeric_limits<float>::infinity());
+    auto az_bin = [](double az) {
+        double norm = (az + kPi) / kTwoPi;
+        norm -= std::floor(norm);
+        return std::clamp(static_cast<int>(norm * kNumAz), 0, kNumAz - 1);
+      };
+    for (const auto & point : *frame.cloud) {
+      const double r = std::sqrt(point.x * point.x + point.y * point.y + point.z * point.z);
+      if (!std::isfinite(r) || r < 0.25) {continue;}
+      const double el = std::atan2(point.z, std::hypot(point.x, point.y));
+      const double el_f = (el - kMinEl) * kElScale;
+      if (el_f < -0.5 || el_f > static_cast<double>(kNumEl) - 0.5) {continue;}
+      const int eb = std::clamp(static_cast<int>(std::lround(el_f)), 0, kNumEl - 1);
+      const int ab = az_bin(std::atan2(point.y, point.x));
+      float & slot = range_img[static_cast<size_t>(eb * kNumAz + ab)];
+      if (static_cast<float>(r) < slot) {slot = static_cast<float>(r);}
+    }
+
+    const Eigen::Isometry3d sensor_from_world = frame.pose.inverse();
+    for (auto it = voxels_.begin(); it != voxels_.end(); ) {
+      if (incoming.count(it->first) > 0 || it->second.keyframe_hits >= 4) {
+        ++it;
+        continue;
+      }
+      const Eigen::Vector3d world_pt = it->second.sum / static_cast<double>(it->second.count);
+      if (world_pt.z() < kMinDynamicHeight) {
+        ++it;
+        continue;
+      }
+      const Eigen::Vector3d ps = sensor_from_world * world_pt;
+      const double r_vox = ps.norm();
+      if (r_vox < kClearMinRange || r_vox > kClearMaxRange) {
+        ++it;
+        continue;
+      }
+      const double el = std::atan2(ps.z(), std::hypot(ps.x(), ps.y()));
+      const double el_f = (el - kMinEl) * kElScale;
+      if (el_f < -0.5 || el_f > static_cast<double>(kNumEl) - 0.5) {
+        ++it;
+        continue;
+      }
+      const int eb = std::clamp(static_cast<int>(std::lround(el_f)), 0, kNumEl - 1);
+      const int ab = az_bin(std::atan2(ps.y(), ps.x()));
+      double r_min = std::numeric_limits<double>::infinity();
+      for (int da = -1; da <= 1; ++da) {
+        int a = (ab + da + kNumAz) % kNumAz;
+        r_min = std::min(r_min, static_cast<double>(range_img[static_cast<size_t>(eb * kNumAz + a)]));
+      }
+      // 真实稠密雷达扫描允许开放天空 inf 射线清障；稀疏/合成小点云仅在命中后方实墙（有限距离）时才判穿透
+      const bool allow_sky_clear = frame.cloud->size() >= 100;
+      const bool seen_through =
+        (std::isfinite(r_min) && r_min > r_vox + kVisibilityMargin) ||
+        (allow_sky_clear && !std::isfinite(r_min));
+      if (seen_through) {
+        ++it->second.clear_misses;
+        if (it->second.clear_misses >= 2 && it->second.clear_misses > it->second.keyframe_hits) {
+          it = voxels_.erase(it);
+          continue;
+        }
+      }
+      ++it;
+    }
   }
   keyframes_.push_back(std::move(record));
 }

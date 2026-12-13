@@ -50,7 +50,7 @@ _CHOICES = {
 }
 _BOOLEANS = (
     'slam', 'mapping_3d', 'dynamic_obstacles', 'gui', 'rviz', 'local_only', 'use_sim_time',
-    'simulation_rviz', 'joint_state_gui',
+    'simulation_rviz', 'joint_state_gui', 'use_imu',
 )
 _PATHS = (
     'world', 'map', 'mapping_directory', 'params_file', 'frontend_params_file',
@@ -78,6 +78,7 @@ def _read_settings(path):
         raise RuntimeError(f'Cannot read {path}: {error}') from error
     if not isinstance(settings, dict):
         raise RuntimeError(f'{path} must contain a JSON object.')
+    settings.setdefault('use_imu', False)  # 旧配置沿用纯雷达里程计。
     expected = set(_CHOICES) | set(_BOOLEANS) | set(_PATHS) | set(_SPAWN) | {'view_map_frame'}
     unknown = settings.keys() - expected
     if unknown:
@@ -212,15 +213,17 @@ def _live_mapping_rviz_config(share, *, navigation):
     return cached
 
 
-def _robot_description(share, lidar_type):
+def _robot_description(share, settings):
     xacro = shlex.quote(str(share / 'urdf/robot.urdf.xacro'))
-    return ParameterValue(Command(['xacro ', xacro, ' lidar_type:=', lidar_type]), value_type=str)
+    return ParameterValue(Command([
+        'xacro ', xacro, ' lidar_type:=', settings['lidar_type'],
+        ' use_imu:=', str(settings['use_imu']).lower()]), value_type=str)
 
 
 def _display_actions(settings, share):
     actions = [
         Node(package='robot_state_publisher', executable='robot_state_publisher',
-             parameters=[{'robot_description': _robot_description(share, settings['lidar_type'])}]),
+             parameters=[{'robot_description': _robot_description(share, settings)}]),
     ]
     if settings['joint_state_gui']:
         actions.append(Node(package='joint_state_publisher_gui', executable='joint_state_publisher_gui'))
@@ -250,13 +253,15 @@ def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
     clock = {'use_sim_time': use_sim_time}
     gazebo = Path(get_package_share_directory('gazebo_ros'))
     house = Path(get_package_share_directory('turtlebot3_gazebo')) / 'worlds/turtlebot3_house.world'
-    world = _path(settings['world'], config_dir, house)
+    world_path = Path(_path(settings['world'], config_dir, house)).resolve()
+    if not world_path.is_file():
+        raise RuntimeError(f'Gazebo world from "world" does not exist: {world_path}')
+    world = str(world_path)
     actions = [
         AppendEnvironmentVariable('GAZEBO_MODEL_PATH', '/usr/share/gazebo-11/models'),
         AppendEnvironmentVariable('GAZEBO_RESOURCE_PATH', '/usr/share/gazebo-11'),
     ]
     # 自动识别外部仿真世界（如 AWS RoboMaker）附带的 models/ 与相对 file://models/... 资源目录。
-    world_path = Path(world).resolve()
     seen_model_dirs = set()
     for candidate_root in (world_path.parent, *world_path.parents[:3]):
         models_dir = candidate_root / 'models'
@@ -270,7 +275,7 @@ def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
             launch_arguments={
                 'world': world, 'pause': 'false', 'verbose': 'true', 'server_required': 'true',
             }.items()))
-    description = _robot_description(share, settings['lidar_type'])
+    description = _robot_description(share, settings)
     actions.append(Node(
         package='robot_state_publisher', executable='robot_state_publisher', output='screen',
         parameters=[{**clock, 'robot_description': description}]))
@@ -284,6 +289,7 @@ def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
         actions.append(Node(
             package='my_nav2_frontend', executable='gicp_frontend', name='gicp_frontend',
             parameters=[params, {**clock, 'publish_navigation_odom': True,
+                                 'use_imu': settings['use_imu'],
                                  'alignment_mode': settings['frontend_mode'],
                                  'publish_mapping_keyframes': mapping_enabled}],
             output='screen'))
@@ -306,7 +312,7 @@ def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
     if settings['gui']:
         post_spawn.append(IncludeLaunchDescription(
             PythonLaunchDescriptionSource(str(gazebo / 'launch/gzclient.launch.py'))))
-    if settings['dynamic_obstacles']:
+    if settings['dynamic_obstacles'] and 'bookstore' in world_path.name.lower():
         post_spawn.append(Node(
             package='my_nav2_robot', executable='dynamic_obstacles.py',
             name='dynamic_obstacles', output='screen',

@@ -13,6 +13,7 @@ endif()
 set(CMAKE_CXX_STANDARD 17)
 
 find_package(ament_cmake REQUIRED)
+find_package(Eigen3 REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
@@ -56,7 +57,7 @@ ament_target_dependencies(gicp_frontend
   pcl_conversions
   my_nav2_interfaces
 )
-target_link_libraries(gicp_frontend keyframe_submap)
+target_link_libraries(gicp_frontend keyframe_submap Eigen3::Eigen)
 if(OpenMP_CXX_FOUND)
   target_link_libraries(gicp_frontend OpenMP::OpenMP_CXX)
 endif()
@@ -72,6 +73,9 @@ if(BUILD_TESTING)
   find_package(Python3 REQUIRED COMPONENTS Interpreter)
   ament_add_gtest(test_keyframe_submap test/test_keyframe_submap.cpp)
   target_link_libraries(test_keyframe_submap keyframe_submap)
+  ament_add_gtest(test_gyro_buffer test/test_gyro_buffer.cpp)
+  target_include_directories(test_gyro_buffer PRIVATE include)
+  target_link_libraries(test_gyro_buffer Eigen3::Eigen)
   ament_add_test(gicp_odometry
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_gicp_odometry.py
     GENERATE_RESULT_FOR_RETURN_CODE_ZERO

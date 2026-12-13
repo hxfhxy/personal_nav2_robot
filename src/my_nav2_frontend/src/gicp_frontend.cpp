@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "my_nav2_frontend/gyro_buffer.hpp"
 #include "my_nav2_frontend/keyframe_submap.hpp"
 #include "my_nav2_interfaces/msg/mapping_keyframe.hpp"
 #include "geometry_msgs/msg/pose.hpp"
@@ -21,6 +22,7 @@
 #include "pcl/point_types.h"
 #include "pcl_conversions/pcl_conversions.h"
 #include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "small_gicp/pcl/pcl_registration.hpp"
 #include "tf2_eigen/tf2_eigen.hpp"
@@ -182,6 +184,11 @@ public:
     tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
     tf_buffer_ = std::make_shared<tf2_ros::Buffer>(get_clock());
     tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*tf_buffer_);
+    if (declare_parameter("use_imu", false)) {
+      imu_sub_ = create_subscription<sensor_msgs::msg::Imu>(
+        "/imu", rclcpp::SensorDataQoS().keep_last(100),
+        std::bind(&GicpFrontend::onImu, this, std::placeholders::_1));
+    }
     points_sub_ = create_subscription<sensor_msgs::msg::PointCloud2>(
       // 配准可能赶不上雷达频率，只处理最新点云，不能把历史帧排队送给控制闭环。
       points_topic, rclcpp::SensorDataQoS().keep_last(1),
@@ -214,6 +221,56 @@ private:
     ground_truth_ = pose;
     ground_truth_stamp_ = rclcpp::Time(msg->header.stamp);
     have_ground_truth_ = true;
+  }
+
+  void onImu(const sensor_msgs::msg::Imu::SharedPtr msg)
+  {
+    if (msg->header.frame_id.empty() || msg->angular_velocity_covariance[0] < 0.0) {return;}
+    if (imu_frame_.empty()) {
+      try {
+        imu_to_base_rotation_ = tf2::transformToEigen(tf_buffer_->lookupTransform(
+          base_frame_, msg->header.frame_id, tf2::TimePointZero)).rotation();
+        imu_frame_ = msg->header.frame_id;
+      } catch (const tf2::TransformException & ex) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+          "Waiting for IMU extrinsic: %s", ex.what());
+        return;
+      }
+    }
+    if (msg->header.frame_id != imu_frame_) {return;}
+    const auto & w = msg->angular_velocity;
+    Eigen::Vector3d rate = imu_to_base_rotation_ * Eigen::Vector3d(w.x, w.y, w.z);
+    if (planar_motion_constraint_) {rate.head<2>().setZero();}
+    gyro_.add(rclcpp::Time(msg->header.stamp).nanoseconds(), rate);
+  }
+
+  Eigen::Isometry3d predictIncrement(const rclcpp::Time & stamp, double dt)
+  {
+    Eigen::Isometry3d predicted = Eigen::Isometry3d::Identity();
+    // 纯雷达基线：子地图模式用有界恒速预测，帧间模式用单位变换。
+    if (submap_ && previous_dt_ > 0.0 && dt <= 2.0 * previous_dt_ && dt <= 0.5) {
+      const double ratio = dt / previous_dt_;
+      const Eigen::AngleAxisd rotation(last_increment_.rotation());
+      predicted.linear() = Eigen::AngleAxisd(
+        rotation.angle() * ratio, rotation.axis()).toRotationMatrix();
+      predicted.translation() = last_increment_.translation() * ratio;
+    }
+    if (!imu_sub_ || dt > max_jump_dt_) {return predicted;}
+
+    const auto rotation = gyro_.rotation(previous_.stamp.nanoseconds(), stamp.nanoseconds());
+    if (!rotation || !rotation->allFinite() ||
+      Eigen::AngleAxisd(*rotation).angle() > std::min(
+        max_jump_rotation_, max_jump_angular_speed_ * dt + max_jump_angular_margin_))
+    {
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+        "IMU interval missing or implausible; using lidar-only prediction");
+      return predicted;
+    }
+    // 只替换底盘的旋转初值。转回雷达系时补偿前置雷达的杆臂位移。
+    Eigen::Isometry3d base = base_to_lidar_ * predicted * base_to_lidar_.inverse();
+    base.linear() = *rotation;
+    RCLCPP_INFO_ONCE(get_logger(), "Using IMU angular velocity for GICP rotation prediction");
+    return base_to_lidar_.inverse() * base * base_to_lidar_;
   }
 
   void onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg)
@@ -290,21 +347,12 @@ private:
     }
 
     const double dt = (current.stamp - previous_.stamp).seconds();
+    const auto prediction = predictIncrement(stamp, dt);
     Eigen::Isometry3d delta = Eigen::Isometry3d::Identity();
     Eigen::Isometry3d candidate = Eigen::Isometry3d::Identity();
     bool aligned = false;
     if (submap_) {
-      // 有界恒速预测只作为初值；丢帧较长时退回最后接受的位姿，不读真值。
-      Eigen::Isometry3d guess = accumulated_;
-      if (previous_dt_ > 0.0 && dt <= 2.0 * previous_dt_ && dt <= 0.5) {
-        const double ratio = dt / previous_dt_;
-        const Eigen::AngleAxisd rotation(last_increment_.rotation());
-        Eigen::Isometry3d predicted = Eigen::Isometry3d::Identity();
-        predicted.linear() = Eigen::AngleAxisd(
-          rotation.angle() * ratio, rotation.axis()).toRotationMatrix();
-        predicted.translation() = last_increment_.translation() * ratio;
-        guess = accumulated_ * predicted;
-      }
+      const Eigen::Isometry3d guess = accumulated_ * prediction;
       const auto target = submap_->target(guess.translation());
       if (target->size() >= 50) {
         aligned = align(target, current.cloud, candidate, guess);
@@ -314,7 +362,7 @@ private:
           "Local submap has fewer than 50 points; reduce submap_voxel_leaf");
       }
     } else {
-      aligned = align(previous_.cloud, current.cloud, delta, Eigen::Isometry3d::Identity());
+      aligned = align(previous_.cloud, current.cloud, delta, prediction);
       candidate = accumulated_ * delta;
     }
     if (!aligned) {
@@ -551,6 +599,9 @@ private:
   std::string odom_frame_;
   std::string base_frame_;
   std::string lidar_frame_;
+  std::string imu_frame_;
+  Eigen::Matrix3d imu_to_base_rotation_{Eigen::Matrix3d::Identity()};
+  my_nav2_frontend::GyroBuffer gyro_;
   Eigen::Vector3d self_min_;
   Eigen::Vector3d self_max_;
   double min_registration_height_{0.05};
@@ -590,6 +641,7 @@ private:
   std::shared_ptr<tf2_ros::Buffer> tf_buffer_;
   std::shared_ptr<tf2_ros::TransformListener> tf_listener_;
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr points_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr ground_truth_sub_;
 };
 

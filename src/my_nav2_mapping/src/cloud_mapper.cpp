@@ -26,6 +26,7 @@ public:
     const double rate = declare_parameter("publish_rate", 1.0);
     const auto archive = declare_parameter<std::string>("archive_directory", "");
     const auto load = declare_parameter<std::string>("load_path", "");
+    const bool remove_dynamic = declare_parameter("remove_dynamic_voxels", true);
     if (limit < 1 || !std::isfinite(rate) || rate <= 0 || frame_.empty()) {
       throw std::invalid_argument("Invalid mapper capacity, publishing rate or frame");
     }
@@ -35,7 +36,8 @@ public:
     path_pub_ = create_publisher<nav_msgs::msg::Path>(
       "/mapping/trajectory", rclcpp::QoS(1).transient_local());
     if (load.empty()) {
-      session_ = std::make_unique<MappingSession>(frame_, leaf, max_points_, archive);
+      session_ = std::make_unique<MappingSession>(
+        frame_, leaf, max_points_, archive, remove_dynamic);
       input_ = create_subscription<my_nav2_interfaces::msg::MappingKeyframe>(
         "/frontend/mapping_keyframe", rclcpp::QoS(100).transient_local(),
         std::bind(&CloudMapper::onKeyframe, this, std::placeholders::_1));
