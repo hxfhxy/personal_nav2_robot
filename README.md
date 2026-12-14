@@ -69,6 +69,8 @@ ros2 action send_goal /navigate_to_pose nav2_msgs/action/NavigateToPose \
 
 自写 `MyMPCController` / `MyDWAController` 每周期把 map 下的路径变换到自研时空体素层 `my_nav2_costmap/TemporalVoxelLayer`（odom 坐标系），基于球面深度图可见性在保留静态悬空桌面的同时实时清除移动行人拖尾残影，再进行曲率前瞻速度规划、主动侧绕避障与整车足迹安全校验。
 
+`my_nav2_costmap/dynamic_point_filter` 在源头把 `/points` 拆成 `/static_points`、`/dynamic_points`、`/static_scan` 和 `/dynamic_clusters`：静态点进入静态体素层，动态点进入衰减更快的动态体素层，并按动态簇速度做 0.65 s 恒速预测；GICP 前端在写关键帧和建图点云时也会剔除动态簇，避免移动车进入全局地图。
+
 ## 关键帧与局部子地图前端
 
 JSON 的 `frontend_mode` 默认为 `scan_to_submap`，即关键帧局部子地图配准。改为 `scan_to_scan` 可对照帧间里程计。只验证前端和手动控车时，把 `mode` 设为 `simulation`、`simulation_odom_source` 设为 `gicp`，需要观察车体时打开 `simulation_rviz`。
@@ -101,6 +103,8 @@ JSON 的 `frontend_mode` 默认为 `scan_to_submap`，即关键帧局部子地�
 建图输入 `/frontend/mapping_keyframe` 将点云、完整三维雷达位姿、编号和采集时间放在同一条消息中。建图点云去掉自车和非有限点，**保留地面**，按 0.1 m 降采样；配准仍沿用原来的离地结构过滤。消息位姿为 `T_odom_lidar`，包含外参杆臂和 z / roll / pitch，建图不会使用平面 `/odom` 代替它。
 
 全局地图按 0.1 m 体素累计质心，默认最多 200 万体素，并默认开启 `remove_dynamic_voxels` 基于后续关键帧可见性自动清理移动行人 3D 残影；关键帧点云逐帧落盘，内存保留体素和关键帧位姿 / 文件索引。局部前端仍最多保留 60 帧，早期全局关键帧不会被一起淘汰。收到跳号或前端重启造成的编号冲突时，建图暂停并报错，避免悄悄混入不完整或不同原点的数据；已有地图仍可保存。
+
+`mapping_params.yaml` 的 `min_voxel_points: 2` 只发布累计点数至少为 2 的体素，过滤单点毛刺；关键帧不足 2 帧时仍全量显示，不会出现首帧空白。RViz 的 `Global 3D Map` 使用 1 px 点、0.6 透明度和固定 -0.4~6.5 m 的 Invert Rainbow 色带，估计轨迹为 0.06 m 白色细线，背景为深炭灰蓝。
 
 `launch.json` 的 `mapping_directory` 可指定一个**尚不存在**的长期归档目录，例如 `~/nav2_maps/session_01`。
 

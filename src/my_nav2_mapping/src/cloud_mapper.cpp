@@ -27,8 +27,10 @@ public:
     const auto archive = declare_parameter<std::string>("archive_directory", "");
     const auto load = declare_parameter<std::string>("load_path", "");
     const bool remove_dynamic = declare_parameter("remove_dynamic_voxels", true);
-    if (limit < 1 || !std::isfinite(rate) || rate <= 0 || frame_.empty()) {
-      throw std::invalid_argument("Invalid mapper capacity, publishing rate or frame");
+    const int64_t min_voxel_points = declare_parameter("min_voxel_points", 1);
+    if (limit < 1 || !std::isfinite(rate) || rate <= 0 || frame_.empty() || min_voxel_points < 1) {
+      throw std::invalid_argument(
+        "Invalid mapper capacity, publishing rate, min_voxel_points or frame");
     }
     max_points_ = static_cast<size_t>(limit);
     map_pub_ = create_publisher<sensor_msgs::msg::PointCloud2>(
@@ -37,7 +39,8 @@ public:
       "/mapping/trajectory", rclcpp::QoS(1).transient_local());
     if (load.empty()) {
       session_ = std::make_unique<MappingSession>(
-        frame_, leaf, max_points_, archive, remove_dynamic);
+        frame_, leaf, max_points_, archive, remove_dynamic,
+        static_cast<uint64_t>(min_voxel_points));
       input_ = create_subscription<my_nav2_interfaces::msg::MappingKeyframe>(
         "/frontend/mapping_keyframe", rclcpp::QoS(100).transient_local(),
         std::bind(&CloudMapper::onKeyframe, this, std::placeholders::_1));

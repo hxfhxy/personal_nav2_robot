@@ -93,9 +93,10 @@ size_t MappingSession::Hash::operator()(const Index & index) const
 }
 
 MappingSession::MappingSession(std::string frame, double leaf, size_t max_voxels,
-  const fs::path & archive_directory, bool remove_dynamic_voxels)
+  const fs::path & archive_directory, bool remove_dynamic_voxels, uint64_t min_voxel_points)
 : frame_(std::move(frame)), voxel_leaf_(leaf), max_voxels_(max_voxels),
-  remove_dynamic_voxels_(remove_dynamic_voxels)
+  remove_dynamic_voxels_(remove_dynamic_voxels),
+  min_voxel_points_(std::max<uint64_t>(1, min_voxel_points))
 {
   if (frame_.empty() || !std::isfinite(leaf) || leaf <= 0 || max_voxels == 0) {
     throw std::invalid_argument("Invalid map frame, voxel size or capacity");
@@ -163,8 +164,8 @@ void MappingSession::add(const Keyframe & frame)
     cell.clear_misses = 0;
   }
 
-  // 可选动态鬼影清理：用当前关键帧构建粗粒度球面深度图，剔除仅出现少数帧且随后被多次穿透的动障体素
-  if (remove_dynamic_voxels_ && !keyframes_.empty()) {
+  // 可选动态鬼影清理：仅对真实稠密扫描（>=50点）用球面深度图剔除仅出现少数帧且随后被多次穿透的动障体素
+  if (remove_dynamic_voxels_ && !keyframes_.empty() && frame.cloud->size() >= 50) {
     constexpr int kNumAz = 180;
     constexpr int kNumEl = 16;
     constexpr double kPi = 3.14159265358979323846;
@@ -172,10 +173,10 @@ void MappingSession::add(const Keyframe & frame)
     constexpr double kMinEl = -15.0 * kPi / 180.0;
     constexpr double kMaxEl = 15.0 * kPi / 180.0;
     constexpr double kElScale = static_cast<double>(kNumEl - 1) / (kMaxEl - kMinEl);
-    constexpr double kClearMinRange = 1.0;
+    constexpr double kClearMinRange = 0.35;
     constexpr double kClearMaxRange = 5.5;
-    constexpr double kVisibilityMargin = 0.30;
-    constexpr double kMinDynamicHeight = 0.25;
+    constexpr double kVisibilityMargin = 0.25;
+    constexpr double kMinDynamicHeight = 0.06;
 
     std::vector<float> range_img(static_cast<size_t>(kNumAz * kNumEl),
       std::numeric_limits<float>::infinity());
@@ -252,9 +253,21 @@ MapData MappingSession::data() const
   result.keyframes = keyframes_;
   result.cloud = std::make_shared<Cloud>();
   result.cloud->reserve(voxels_.size());
+  // 只有历史关键帧足够多时才启用"至少 N 次确认"过滤，首帧仍完整显示，避免空白地图。
+  const bool apply_min_pts =
+    (min_voxel_points_ > 1) && (keyframes_.size() >= min_voxel_points_);
   for (const auto & entry : voxels_) {
+    if (apply_min_pts && entry.second.count < min_voxel_points_) {
+      continue;
+    }
     const Eigen::Vector3d point = entry.second.sum / entry.second.count;
     result.cloud->push_back(pcl::PointXYZ(point.x(), point.y(), point.z()));
+  }
+  if (result.cloud->empty() && !voxels_.empty()) {
+    for (const auto & entry : voxels_) {
+      const Eigen::Vector3d point = entry.second.sum / entry.second.count;
+      result.cloud->push_back(pcl::PointXYZ(point.x(), point.y(), point.z()));
+    }
   }
   return result;
 }

@@ -45,7 +45,8 @@ class MappingSession
 {
 public:
   MappingSession(std::string frame, double voxel_leaf, size_t max_voxels,
-    const std::filesystem::path & archive_directory, bool remove_dynamic_voxels = false);
+    const std::filesystem::path & archive_directory, bool remove_dynamic_voxels = false,
+    uint64_t min_voxel_points = 1);
   void add(const Keyframe & frame);
   MapData data() const;
   size_t pointCount() const {return voxels_.size();}
@@ -71,6 +72,7 @@ private:
   double voxel_leaf_;
   size_t max_voxels_;
   bool remove_dynamic_voxels_{false};
+  uint64_t min_voxel_points_{1};
   std::filesystem::path directory_;
   Voxels voxels_;
   std::vector<ArchivedKeyframe> keyframes_;

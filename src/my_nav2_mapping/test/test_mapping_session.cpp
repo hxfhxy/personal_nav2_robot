@@ -152,3 +152,28 @@ TEST_F(MappingTest, RemovesDynamicObstacleVoxelsSeenThroughByLaterKeyframes)
   EXPECT_EQ(ped_voxels, 0);
   EXPECT_GT(wall_voxels, 20);
 }
+
+TEST_F(MappingTest, FiltersSingleHitStrayVoxelsWhenMinVoxelPointsConfigured)
+{
+  MappingSession session(
+    "odom", 0.1, 1000, directory / "live", /*remove_dynamic_voxels=*/false, /*min_voxel_points=*/2);
+
+  auto kf0 = frame(0, 0.0);
+  auto c0 = std::make_shared<Cloud>();
+  c0->push_back(pcl::PointXYZ(1.0f, 0.0f, 0.5f));  // confirmed across 2 keyframes
+  c0->push_back(pcl::PointXYZ(5.0f, 5.0f, 3.0f));  // single-hit stray point
+  kf0.cloud = c0;
+  session.add(kf0);
+  // Before reaching min_voxel_points keyframes, initial map still renders non-empty.
+  EXPECT_EQ(session.data().cloud->size(), 2u);
+
+  auto kf1 = frame(1, 0.0);
+  auto c1 = std::make_shared<Cloud>();
+  c1->push_back(pcl::PointXYZ(1.0f, 0.0f, 0.5f));
+  kf1.cloud = c1;
+  session.add(kf1);
+
+  const auto map = session.data();
+  ASSERT_EQ(map.cloud->size(), 1u);
+  EXPECT_NEAR(map.cloud->front().x, 1.0f, 1e-4);
+}
