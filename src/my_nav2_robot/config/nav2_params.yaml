@@ -166,8 +166,8 @@ controller_server:
       # general_goal_checker 的 xy_goal_tolerance 一致，否则一个说到了、一个还在转。
       goal_tolerance: 0.25
       goal_yaw_tolerance: 0.10
-      # 车心已在膨胀带或所有轨迹都被判撞时，允许小幅倒车脱困（仍全程检查车身轮廓防穿墙）
-      escape_reverse_speed: 0.25
+      # 车心已在膨胀带或所有轨迹都被判撞时，允许小幅倒车脱困（需接近行人步速 0.36 m/s，仍全程检查车身轮廓防穿墙）
+      escape_reverse_speed: 0.35
       # 碰撞检查把车体轮廓也算进去；关掉退回只查中心点
       check_footprint: true
       # 中心与车身轮廓统一使用该未知格通行规则
@@ -194,7 +194,7 @@ controller_server:
       mpc_terminal_weight_scale: 2.0
       mpc_rotate_to_heading_angle: 1.0
       mpc_yield_timeout: 1.5
-      mpc_avoidance_trigger_cost: 130
+      mpc_avoidance_trigger_cost: 95
       mpc_admm_max_iters: 80
       linear_granularity: 0.05
       angular_granularity: 0.025
@@ -231,16 +231,16 @@ local_costmap:
       # URDF 车体 x ∈ [-0.28, +0.12]（雷达前缘 +0.13）、轮宽 y ∈ [-0.195, +0.195]；
       # 留约 1~2 cm 安全余量，去掉原来多出 9 cm 的前部虚空足迹以减少窄弯卡角。
       footprint: "[[0.15, 0.205], [0.15, -0.205], [-0.29, -0.205], [-0.29, 0.205]]"
-      plugins: ["static_layer", "temporal_voxel_layer", "inflation_layer"]
+      plugins: ["static_layer", "static_voxel_layer", "dynamic_voxel_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
         map_topic: /map
-      temporal_voxel_layer:
+      static_voxel_layer:
         plugin: "my_nav2_costmap/TemporalVoxelLayer"
         enabled: True
-        topic: /points
-        publish_marked_cloud: True
+        topic: /static_points
+        publish_marked_cloud: False
         z_resolution: 0.10
         min_obstacle_height: 0.25
         max_obstacle_height: 1.50
@@ -255,7 +255,34 @@ local_costmap:
         visibility_margin: 0.20
         free_decay_time: 0.15
         free_clear_hits: 2
-        occluded_decay_time: 1.0
+        occluded_decay_time: 1.5
+        filter_self_box: True
+        transform_tolerance: 0.5
+      dynamic_voxel_layer:
+        plugin: "my_nav2_costmap/TemporalVoxelLayer"
+        enabled: True
+        topic: /dynamic_points
+        publish_marked_cloud: True
+        z_resolution: 0.10
+        min_obstacle_height: 0.05
+        max_obstacle_height: 1.50
+        obstacle_min_range: 0.30
+        obstacle_max_range: 3.5
+        clear_max_range: 4.0
+        min_elevation_deg: -15.0
+        max_elevation_deg: 15.0
+        num_azimuth_bins: 360
+        num_elevation_bins: 16
+        az_neighbor_radius: 1
+        visibility_margin: 0.15
+        free_decay_time: 0.10
+        free_clear_hits: 1
+        occluded_decay_time: 0.35
+        dynamic_clusters_topic: /dynamic_clusters
+        prediction_horizon: 0.65
+        prediction_step: 0.20
+        min_prediction_speed: 0.14
+        max_prediction_dist: 0.45
         filter_self_box: True
         transform_tolerance: 0.5
       inflation_layer:
@@ -276,15 +303,15 @@ global_costmap:
       resolution: 0.05
       transform_tolerance: 1.0
       track_unknown_space: true
-      plugins: ["static_layer", "temporal_voxel_layer", "inflation_layer"]
+      plugins: ["static_layer", "static_voxel_layer", "dynamic_voxel_layer", "inflation_layer"]
       static_layer:
         plugin: "nav2_costmap_2d::StaticLayer"
         map_subscribe_transient_local: True
         footprint_clearing_enabled: False
-      temporal_voxel_layer:
+      static_voxel_layer:
         plugin: "my_nav2_costmap/TemporalVoxelLayer"
         enabled: True
-        topic: /points
+        topic: /static_points
         publish_marked_cloud: False
         z_resolution: 0.10
         min_obstacle_height: 0.25
@@ -301,6 +328,33 @@ global_costmap:
         free_decay_time: 0.25
         free_clear_hits: 1
         occluded_decay_time: 0.0
+        filter_self_box: True
+        transform_tolerance: 0.5
+      dynamic_voxel_layer:
+        plugin: "my_nav2_costmap/TemporalVoxelLayer"
+        enabled: True
+        topic: /dynamic_points
+        publish_marked_cloud: False
+        z_resolution: 0.10
+        min_obstacle_height: 0.05
+        max_obstacle_height: 1.50
+        obstacle_min_range: 0.30
+        obstacle_max_range: 4.0
+        clear_max_range: 4.5
+        min_elevation_deg: -15.0
+        max_elevation_deg: 15.0
+        num_azimuth_bins: 360
+        num_elevation_bins: 16
+        az_neighbor_radius: 1
+        visibility_margin: 0.15
+        free_decay_time: 0.10
+        free_clear_hits: 1
+        occluded_decay_time: 0.35
+        dynamic_clusters_topic: /dynamic_clusters
+        prediction_horizon: 0.65
+        prediction_step: 0.20
+        min_prediction_speed: 0.14
+        max_prediction_dist: 0.45
         filter_self_box: True
         transform_tolerance: 0.5
       inflation_layer:

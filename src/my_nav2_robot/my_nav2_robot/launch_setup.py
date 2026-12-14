@@ -188,10 +188,12 @@ def _live_mapping_rviz_config(share, *, navigation):
         ]
         nav_config.setdefault('Window Geometry', {}).update({'Hide Right Dock': False})
         nav_config['Window Geometry'].setdefault('Views', {})['collapsed'] = False
-        # 调淡 2D 占据栅格并隐藏代价地图叠加，让立体 Z 轴着色三维点云清晰呈现。
+        # 调淡 2D 占据栅格并隐藏代价地图叠加与前端子地图冗余层，让静态 3D 建图与实时动态点云清晰呈现。
         for display in nav_view['Displays']:
             if display.get('Class') == 'rviz_default_plugins/Map' and display.get('Name') == 'Map':
                 display.update(Alpha=0.35, **{'Draw Behind': True})
+            if display.get('Name') == 'Frontend Submap':
+                display.update(Enabled=False, Value=False)
             for sub in display.get('Displays', []):
                 if sub.get('Name') in ('Global Costmap', 'Local Costmap'):
                     sub.update(Enabled=False, Value=False)
@@ -201,6 +203,36 @@ def _live_mapping_rviz_config(share, *, navigation):
                 if item.get('Name') == 'Global 3D Map':
                     item['Size (Pixels)'] = 4
                 nav_view['Displays'].append(item)
+        nav_view['Displays'].append({
+            'Class': 'rviz_default_plugins/PointCloud2',
+            'Name': 'Dynamic Obstacles',
+            'Enabled': True,
+            'Value': True,
+            'Topic': {
+                'Value': '/dynamic_points',
+                'Depth': 5,
+                'Reliability Policy': 'Reliable',
+                'Durability Policy': 'Volatile',
+            },
+            'Style': 'Points',
+            'Size (Pixels)': 6,
+            'Color Transformer': 'FlatColor',
+            'Color': '255; 75; 20',
+            'Alpha': 1.0,
+            'Decay Time': 0,
+        })
+        nav_view['Displays'].append({
+            'Class': 'rviz_default_plugins/MarkerArray',
+            'Name': 'Dynamic Tracks',
+            'Enabled': True,
+            'Value': True,
+            'Topic': {
+                'Value': '/dynamic_markers',
+                'Depth': 5,
+                'Reliability Policy': 'Reliable',
+                'Durability Policy': 'Volatile',
+            },
+        })
         config = nav_config
     else:
         robot_model = next(display for display in nav_view['Displays']
@@ -302,6 +334,10 @@ def _gazebo_actions(settings, share, config_dir, odom_source, mapping_enabled):
             parameters=[params, {**clock,
                                  'archive_directory': _path(settings['mapping_directory'], config_dir)}],
             output='screen'))
+    # 源头动静分离节点：将 /points 与 /scan 拆分为 /static_points、/dynamic_points、/static_scan 和 /dynamic_clusters
+    actions.append(Node(
+        package='my_nav2_costmap', executable='dynamic_point_filter', name='dynamic_point_filter',
+        parameters=[clock], output='screen'))
     spawn_entity = Node(
         package='gazebo_ros', executable='spawn_entity.py', output='screen',
         arguments=['-topic', 'robot_description', '-entity', 'my_nav2_robot',

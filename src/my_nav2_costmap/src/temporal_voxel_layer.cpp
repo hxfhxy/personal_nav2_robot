@@ -44,11 +44,21 @@ void TemporalVoxelLayer::onInitialize()
   declareParameter("occluded_decay_time", rclcpp::ParameterValue(0.0));
   declareParameter("filter_self_box", rclcpp::ParameterValue(true));
   declareParameter("transform_tolerance", rclcpp::ParameterValue(0.5));
+  declareParameter("dynamic_clusters_topic", rclcpp::ParameterValue(std::string("")));
+  declareParameter("prediction_horizon", rclcpp::ParameterValue(0.0));
+  declareParameter("prediction_step", rclcpp::ParameterValue(0.20));
+  declareParameter("min_prediction_speed", rclcpp::ParameterValue(0.14));
+  declareParameter("max_prediction_dist", rclcpp::ParameterValue(0.45));
 
   node->get_parameter(name_ + ".enabled", enabled_);
   node->get_parameter(name_ + ".topic", topic_);
   node->get_parameter(name_ + ".publish_marked_cloud", publish_marked_cloud_);
   node->get_parameter(name_ + ".transform_tolerance", transform_tolerance_);
+  node->get_parameter(name_ + ".dynamic_clusters_topic", dynamic_clusters_topic_);
+  node->get_parameter(name_ + ".prediction_horizon", prediction_horizon_);
+  node->get_parameter(name_ + ".prediction_step", prediction_step_);
+  node->get_parameter(name_ + ".min_prediction_speed", min_prediction_speed_);
+  node->get_parameter(name_ + ".max_prediction_dist", max_prediction_dist_);
 
   TemporalVoxelGrid::Config cfg;
   cfg.xy_resolution = layered_costmap_->getCostmap()->getResolution();
@@ -94,6 +104,13 @@ void TemporalVoxelLayer::onInitialize()
     std::bind(&TemporalVoxelLayer::onCloud, this, std::placeholders::_1),
     sub_options);
 
+  if (!dynamic_clusters_topic_.empty() && prediction_horizon_ > 1e-3) {
+    clusters_sub_ = node->create_subscription<geometry_msgs::msg::PoseArray>(
+      dynamic_clusters_topic_, rclcpp::QoS(5).reliable(),
+      std::bind(&TemporalVoxelLayer::onDynamicClusters, this, std::placeholders::_1),
+      sub_options);
+  }
+
   if (publish_marked_cloud_) {
     marked_cloud_pub_ = node->create_publisher<sensor_msgs::msg::PointCloud2>(
       "voxel_marked_cloud", rclcpp::QoS(1));
@@ -130,6 +147,9 @@ void TemporalVoxelLayer::reset()
   }
   pending_cloud_.reset();
   has_pending_cloud_ = false;
+  latest_clusters_.reset();
+  predicted_discs_.clear();
+  last_pred_bounds_ = DirtyBounds{};
   last_scan_stamp_s_ = -1.0;
 
   const auto * master = layered_costmap_->getCostmap();
@@ -167,6 +187,12 @@ void TemporalVoxelLayer::onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr 
   std::lock_guard<std::mutex> lock(scan_mutex_);
   pending_cloud_ = msg;
   has_pending_cloud_ = true;
+}
+
+void TemporalVoxelLayer::onDynamicClusters(const geometry_msgs::msg::PoseArray::SharedPtr msg)
+{
+  std::lock_guard<std::mutex> lock(scan_mutex_);
+  latest_clusters_ = msg;
 }
 
 void TemporalVoxelLayer::updateBounds(
@@ -270,6 +296,69 @@ void TemporalVoxelLayer::updateBounds(
     }
   }
 
+  // 若启用恒速动态预测，则把正在移动的行人前向投影 0.2~prediction_horizon s 写入瞬时预测盘（无残影、仅前向预警）
+  if (last_pred_bounds_.dirty) {
+    *min_x = std::min(*min_x, last_pred_bounds_.min_x);
+    *min_y = std::min(*min_y, last_pred_bounds_.min_y);
+    *max_x = std::max(*max_x, last_pred_bounds_.max_x);
+    *max_y = std::max(*max_y, last_pred_bounds_.max_y);
+  }
+  predicted_discs_.clear();
+  DirtyBounds cur_pred_bounds;
+  if (!dynamic_clusters_topic_.empty() && prediction_horizon_ > 1e-3) {
+    geometry_msgs::msg::PoseArray::SharedPtr clusters;
+    {
+      std::lock_guard<std::mutex> lock(scan_mutex_);
+      clusters = latest_clusters_;
+    }
+    const double now_s = (last_scan_stamp_s_ > 0.0) ? last_scan_stamp_s_ : clock_->now().seconds();
+    if (clusters && !clusters->poses.empty() &&
+      std::abs(now_s - rclcpp::Time(clusters->header.stamp).seconds()) <= 0.40)
+    {
+      Eigen::Isometry3d world_from_clusters = Eigen::Isometry3d::Identity();
+      bool tf_ok = true;
+      if (!clusters->header.frame_id.empty() && clusters->header.frame_id != global_frame_) {
+        try {
+          const auto tf_wc = tf_->lookupTransform(
+            global_frame_, clusters->header.frame_id, tf2::TimePointZero);
+          world_from_clusters = tf2::transformToEigen(tf_wc);
+        } catch (const tf2::TransformException &) {
+          tf_ok = false;
+        }
+      }
+      if (tf_ok) {
+        const Eigen::Matrix2d rot2 = world_from_clusters.linear().topLeftCorner<2, 2>();
+        const double step = std::max(0.08, prediction_step_);
+        const double max_range = grid_->config().obstacle_max_range;
+        for (const auto & p : clusters->poses) {
+          const Eigen::Vector3d pos_w = world_from_clusters * Eigen::Vector3d(p.position.x, p.position.y, 0.0);
+          if (std::hypot(pos_w.x() - robot_x, pos_w.y() - robot_y) > max_range) {
+            continue;
+          }
+          const Eigen::Vector2d vel_w = rot2 * Eigen::Vector2d(p.orientation.x, p.orientation.y);
+          const double speed = vel_w.norm();
+          if (speed < min_prediction_speed_) {
+            continue;
+          }
+          const double radius = std::clamp(p.position.z, 0.14, 0.28);
+          for (double t = step; t <= prediction_horizon_ + 1e-6; t += step) {
+            const double travel = std::min(speed * t, max_prediction_dist_);
+            const Eigen::Vector2d pred = pos_w.head<2>() + (vel_w / speed) * travel;
+            predicted_discs_.push_back(PredictedDisc{pred.x(), pred.y(), radius});
+            cur_pred_bounds.touch(pred.x(), pred.y(), radius + grid_->config().xy_resolution);
+          }
+        }
+      }
+    }
+  }
+  if (cur_pred_bounds.dirty) {
+    *min_x = std::min(*min_x, cur_pred_bounds.min_x);
+    *min_y = std::min(*min_y, cur_pred_bounds.min_y);
+    *max_x = std::max(*max_x, cur_pred_bounds.max_x);
+    *max_y = std::max(*max_y, cur_pred_bounds.max_y);
+  }
+  last_pred_bounds_ = cur_pred_bounds;
+
   current_ = true;
 }
 
@@ -294,6 +383,29 @@ void TemporalVoxelLayer::updateCosts(
     const int imy = static_cast<int>(my);
     if (imx >= min_i && imx < max_i && imy >= min_j && imy < max_j) {
       master_grid.setCost(mx, my, nav2_costmap_2d::LETHAL_OBSTACLE);
+    }
+  }
+
+  for (const auto & disc : predicted_discs_) {
+    const int cell_r = static_cast<int>(std::ceil(disc.radius / res));
+    unsigned int cx = 0;
+    unsigned int cy = 0;
+    if (!master_grid.worldToMap(disc.x, disc.y, cx, cy)) {
+      continue;
+    }
+    const double r2 = disc.radius * disc.radius;
+    for (int dx = -cell_r; dx <= cell_r; ++dx) {
+      const int imx = static_cast<int>(cx) + dx;
+      if (imx < min_i || imx >= max_i) {continue;}
+      for (int dy = -cell_r; dy <= cell_r; ++dy) {
+        const int imy = static_cast<int>(cy) + dy;
+        if (imy < min_j || imy >= max_j) {continue;}
+        if ((dx * dx + dy * dy) * res * res <= r2) {
+          master_grid.setCost(
+            static_cast<unsigned int>(imx), static_cast<unsigned int>(imy),
+            nav2_costmap_2d::LETHAL_OBSTACLE);
+        }
+      }
     }
   }
 }

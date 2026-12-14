@@ -13,6 +13,7 @@
 #include "my_nav2_frontend/keyframe_submap.hpp"
 #include "my_nav2_interfaces/msg/mapping_keyframe.hpp"
 #include "geometry_msgs/msg/pose.hpp"
+#include "geometry_msgs/msg/pose_array.hpp"
 #include "geometry_msgs/msg/transform_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "nav_msgs/msg/path.hpp"
@@ -196,6 +197,9 @@ public:
     ground_truth_sub_ = create_subscription<nav_msgs::msg::Odometry>(
       ground_truth_topic, 10,
       std::bind(&GicpFrontend::onGroundTruth, this, std::placeholders::_1));
+    dynamic_clusters_sub_ = create_subscription<geometry_msgs::msg::PoseArray>(
+      declare_parameter("dynamic_clusters_topic", "/dynamic_clusters"), 5,
+      std::bind(&GicpFrontend::onDynamicClusters, this, std::placeholders::_1));
 
     RCLCPP_INFO(
       get_logger(),
@@ -221,6 +225,63 @@ private:
     ground_truth_ = pose;
     ground_truth_stamp_ = rclcpp::Time(msg->header.stamp);
     have_ground_truth_ = true;
+  }
+
+  void onDynamicClusters(const geometry_msgs::msg::PoseArray::SharedPtr msg)
+  {
+    std::vector<Eigen::Vector3d> clusters;
+    clusters.reserve(msg->poses.size());
+    for (const auto & p : msg->poses) {
+      if (std::isfinite(p.position.x) && std::isfinite(p.position.y) &&
+        std::isfinite(p.position.z) && p.position.z > 0.0)
+      {
+        clusters.emplace_back(p.position.x, p.position.y, p.position.z);
+      }
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    dynamic_clusters_ = std::move(clusters);
+    dynamic_clusters_stamp_ = rclcpp::Time(msg->header.stamp);
+  }
+
+  pcl::PointCloud<pcl::PointXYZ>::Ptr stripDynamicPoints(
+    const pcl::PointCloud<pcl::PointXYZ>::Ptr & input,
+    const Eigen::Isometry3d & sensor_pose,
+    const rclcpp::Time & stamp)
+  {
+    if (!input || !publish_navigation_odom_) {
+      return input;
+    }
+    std::vector<Eigen::Vector3d> clusters;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (dynamic_clusters_.empty() ||
+        std::abs((stamp - dynamic_clusters_stamp_).seconds()) > 0.6)
+      {
+        return input;
+      }
+      clusters = dynamic_clusters_;
+    }
+    auto filtered = std::make_shared<pcl::PointCloud<pcl::PointXYZ>>();
+    filtered->reserve(input->size());
+    for (const auto & pt : *input) {
+      const Eigen::Vector3d wp = sensor_pose * Eigen::Vector3d(pt.x, pt.y, pt.z);
+      bool is_dyn = false;
+      if (wp.z() >= 0.03) {
+        for (const auto & c : clusters) {
+          const double r = c.z() + 0.16;
+          const double dx = wp.x() - c.x();
+          const double dy = wp.y() - c.y();
+          if (dx * dx + dy * dy <= r * r) {
+            is_dyn = true;
+            break;
+          }
+        }
+      }
+      if (!is_dyn) {
+        filtered->push_back(pt);
+      }
+    }
+    return (filtered->size() >= 50) ? filtered : input;
   }
 
   void onImu(const sensor_msgs::msg::Imu::SharedPtr msg)
@@ -417,8 +478,12 @@ private:
     last_increment_ = delta;
     previous_dt_ = dt;
     if (submap_) {
-      if (submap_->addIfNeeded(cloud, accumulated_, stamp.nanoseconds())) {
-        publishMappingKeyframe(mapping_cloud, msg->header.stamp);
+      const Eigen::Isometry3d sensor_pose = publish_navigation_odom_ ?
+        base_to_lidar_ * accumulated_ : accumulated_;
+      auto static_cloud = stripDynamicPoints(cloud, sensor_pose, stamp);
+      if (submap_->addIfNeeded(static_cloud, accumulated_, stamp.nanoseconds())) {
+        auto static_mapping = stripDynamicPoints(mapping_cloud, sensor_pose, stamp);
+        publishMappingKeyframe(static_mapping, msg->header.stamp);
       }
       submap_->target(accumulated_.translation());
       publishSubmap(msg->header.stamp);
@@ -630,6 +695,8 @@ private:
   Eigen::Isometry3d ground_truth_{Eigen::Isometry3d::Identity()};
   bool have_ground_truth_{false};
   rclcpp::Time ground_truth_stamp_{0, 0, RCL_ROS_TIME};
+  std::vector<Eigen::Vector3d> dynamic_clusters_;
+  rclcpp::Time dynamic_clusters_stamp_{0, 0, RCL_ROS_TIME};
   std::mutex mutex_;
 
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr odom_pub_;
@@ -643,6 +710,7 @@ private:
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr points_sub_;
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr imu_sub_;
   rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr ground_truth_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr dynamic_clusters_sub_;
 };
 
 int main(int argc, char ** argv)

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <Eigen/Geometry>
+#include "geometry_msgs/msg/pose_array.hpp"
 #include "nav2_costmap_2d/costmap_layer.hpp"
 #include "nav2_costmap_2d/layered_costmap.hpp"
 #include "rclcpp/rclcpp.hpp"
@@ -41,23 +42,40 @@ public:
   void clearArea(int start_x, int start_y, int end_x, int end_y, bool invert) override;
 
 private:
+  struct PredictedDisc
+  {
+    double x{0.0};
+    double y{0.0};
+    double radius{0.20};
+  };
+
   void onCloud(const sensor_msgs::msg::PointCloud2::SharedPtr msg);
+  void onDynamicClusters(const geometry_msgs::msg::PoseArray::SharedPtr msg);
   void publishMarkedCloud(const rclcpp::Time & stamp);
 
   std::string topic_{"/points"};
+  std::string dynamic_clusters_topic_;
   std::string global_frame_;
   std::string robot_base_frame_;
   bool rolling_window_{false};
   bool publish_marked_cloud_{false};
   double transform_tolerance_{0.5};
+  double prediction_horizon_{0.0};
+  double prediction_step_{0.20};
+  double min_prediction_speed_{0.14};
+  double max_prediction_dist_{0.45};
   double last_scan_stamp_s_{-1.0};
 
   std::unique_ptr<TemporalVoxelGrid> grid_;
   std::mutex scan_mutex_;
   sensor_msgs::msg::PointCloud2::SharedPtr pending_cloud_;
   bool has_pending_cloud_{false};
+  geometry_msgs::msg::PoseArray::SharedPtr latest_clusters_;
+  std::vector<PredictedDisc> predicted_discs_;
+  DirtyBounds last_pred_bounds_;
 
   rclcpp::Subscription<sensor_msgs::msg::PointCloud2>::SharedPtr cloud_sub_;
+  rclcpp::Subscription<geometry_msgs::msg::PoseArray>::SharedPtr clusters_sub_;
   rclcpp_lifecycle::LifecyclePublisher<sensor_msgs::msg::PointCloud2>::SharedPtr marked_cloud_pub_;
 };
 
