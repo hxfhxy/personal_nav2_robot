@@ -188,21 +188,22 @@ def _live_mapping_rviz_config(share, *, navigation):
         ]
         nav_config.setdefault('Window Geometry', {}).update({'Hide Right Dock': False})
         nav_config['Window Geometry'].setdefault('Views', {})['collapsed'] = False
-        # 调淡 2D 占据栅格并隐藏代价地图叠加与前端子地图冗余层，让静态 3D 建图与实时动态点云清晰呈现。
+        # 同步深炭灰蓝背景与 1 px 精细三维点云风格，隐藏冗余 2D/体素/原始点云叠加层。
+        if 'Background Color' in mapping_view.get('Global Options', {}):
+            nav_view.setdefault('Global Options', {})['Background Color'] = (
+                mapping_view['Global Options']['Background Color']
+            )
         for display in nav_view['Displays']:
             if display.get('Class') == 'rviz_default_plugins/Map' and display.get('Name') == 'Map':
-                display.update(Alpha=0.35, **{'Draw Behind': True})
-            if display.get('Name') == 'Frontend Submap':
+                display.update(Alpha=0.25, **{'Draw Behind': True})
+            if display.get('Name') in ('Grid', 'Lidar', 'Frontend Submap', 'Frontend Keyframes'):
                 display.update(Enabled=False, Value=False)
             for sub in display.get('Displays', []):
-                if sub.get('Name') in ('Global Costmap', 'Local Costmap'):
+                if sub.get('Name') in ('Global Costmap', 'Local Costmap', 'VoxelGrid'):
                     sub.update(Enabled=False, Value=False)
         for display in mapping_view['Displays']:
             if display.get('Topic', {}).get('Value', '').startswith('/mapping/'):
-                item = dict(display)
-                if item.get('Name') == 'Global 3D Map':
-                    item['Size (Pixels)'] = 4
-                nav_view['Displays'].append(item)
+                nav_view['Displays'].append(dict(display))
         nav_view['Displays'].append({
             'Class': 'rviz_default_plugins/PointCloud2',
             'Name': 'Dynamic Obstacles',
@@ -215,10 +216,11 @@ def _live_mapping_rviz_config(share, *, navigation):
                 'Durability Policy': 'Volatile',
             },
             'Style': 'Points',
-            'Size (Pixels)': 6,
+            'Size (Pixels)': 2,
+            'Size (m)': 0.05,
             'Color Transformer': 'FlatColor',
-            'Color': '255; 75; 20',
-            'Alpha': 1.0,
+            'Color': '255; 90; 40',
+            'Alpha': 0.85,
             'Decay Time': 0,
         })
         nav_view['Displays'].append({

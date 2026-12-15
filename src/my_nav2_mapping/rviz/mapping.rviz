@@ -8,12 +8,12 @@ Visualization Manager:
   Displays:
     - Class: rviz_default_plugins/Grid
       Name: Grid
-      Enabled: true
+      Enabled: false
       Cell Size: 1
       Plane Cell Count: 30
-      Color: 120; 120; 120
+      Color: 80; 85; 95
       Reference Frame: <Fixed Frame>
-      Value: true
+      Value: false
     - Class: rviz_default_plugins/PointCloud2
       Name: Global 3D Map
       Enabled: true
@@ -30,10 +30,11 @@ Visualization Manager:
       Color Transformer: AxisColor
       Axis: Z
       Autocompute Value Bounds: false
-      Min Value: -0.4
-      Max Value: 6.5
-      Alpha: 0.6
+      Min Value: -0.2
+      Max Value: 2.6
+      Use Fixed Frame: true
       Invert Rainbow: true
+      Alpha: 0.6
       Decay Time: 0
       Value: true
     - Class: rviz_default_plugins/Path
